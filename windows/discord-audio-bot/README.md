@@ -29,6 +29,13 @@ application and token. The program runs them all; you just make N bots.
    ```
    Open a new shell afterwards so PATH picks them up.
 
+   Windows blocks PowerShell scripts by default, which breaks `npm` ("npm.ps1 cannot be loaded
+   because running scripts is disabled"). Allow local scripts once:
+   ```powershell
+   Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+   ```
+   (Or call `npm.cmd` instead of `npm` everywhere below.)
+
 3. **Get the code and dependencies**:
    ```powershell
    cd C:\
