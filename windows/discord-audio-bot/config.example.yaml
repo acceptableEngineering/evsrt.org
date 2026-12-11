@@ -1,0 +1,26 @@
+# Copy to config.yaml (same folder) and fill in. Tokens go in .env, not here.
+# IDs: Discord -> User Settings -> Advanced -> Developer Mode, then right-click -> Copy ID.
+# Quote the IDs so YAML keeps them as strings.
+
+guild_id: "123456789012345678"
+
+# Optional; any of these can also be set per mapping.
+defaults:
+  ffmpeg: ffmpeg          # or a full path, e.g. C:\ffmpeg\bin\ffmpeg.exe
+  bitrate_kbps: 64        # Opus bitrate (voice-channel max depends on server boost; 64 is safe)
+  max_latency_ms: 400     # drop audio to stay live if more than this is queued
+  gain_db: 0              # adjust level before encoding, e.g. -3 or 6
+
+# One entry per audio device -> voice channel. Each needs its OWN bot (a bot can only
+# be in one voice channel per server).
+mappings:
+  - name: scanner-1                                    # used in logs
+    device: 'CABLE Output (VB-Audio Virtual Cable)'    # from: npm run list-devices (name or @device_cm_ ID)
+    channel_id: "234567890123456789"                   # voice channel
+    token_env: BOT_CHANNEL_1                           # env var in .env holding this bot's token
+
+  - name: scanner-2
+    device: 'CABLE-A Output (VB-Audio Cable A)'
+    channel_id: "345678901234567890"
+    token_env: BOT_CHANNEL_2
+    gain_db: -3
