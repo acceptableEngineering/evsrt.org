@@ -28,7 +28,7 @@ mappings:
 
   # A receiver mapping: the bot runs the SDR itself (receiver.py) instead of capturing a
   # sound device, and anyone typing in this voice channel's text chat can retune it with
-  # /freq, /mode, /squelch, /gain, /preset, /status and /reset. The SDR must not be open in
+  # /scanner (/scanner help lists what it takes). The SDR must not be open in
   # any other program (close SDRTrunk/SDR#). Needs radioconda; see README "Receiver mappings".
   - name: radio
     channel_id: "456789012345678901"
@@ -37,15 +37,15 @@ mappings:
       python: C:\Users\YOU\radioconda\python.exe   # full path; the service doesn't see conda's PATH
       device: "driver=airspy"         # SoapySDR device; list them with: python receiver.py --probe
       sample_rate: 3000000            # Airspy Mini: 3000000 or 6000000
-      frequency_mhz: 146.45           # default channel (also what /reset goes back to)
+      frequency_mhz: 146.45           # default channel (also what /scanner reset goes back to)
       mode: fm                        # fm, am, ssb, usb, lsb
-      squelch_db: -66                 # -150 (or "off") = always open; /status shows the live signal level
+      squelch_db: -66                 # -150 (or "off") = always open; /scanner status shows the signal level
       gain_db: 15                     # SDR gain; Airspy range 0..45
-      bands_mhz:                      # /freq refuses anything outside these
+      bands_mhz:                      # /scanner freq refuses anything outside these
         - [144, 148]
         - [222, 225]
         - [420, 450]
-      presets:                        # optional; /preset <name>
+      presets:                        # optional; /scanner preset <name>, or /scanner <name>
         hangout: { frequency_mhz: 146.45, mode: fm }
         calling: { frequency_mhz: 146.52, mode: fm }
         weak-signal: { frequency_mhz: 144.2, mode: usb, squelch_db: off }

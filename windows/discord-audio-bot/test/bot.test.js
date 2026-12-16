@@ -7,7 +7,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { commandDefs, describe, ffmpegArgs, loadConfig, parseDb, parseDshowDevices, parseFreq, parseMode, planCommand, startSource, suggest } from "../bot.js";
+import {
+  commandDefs, describe, ffmpegArgs, helpText, loadConfig, parseDb, parseDshowDevices, parseFreq, parseMode,
+  parseScanner, planCommand, scannerPlan, startSource, suggest,
+} from "../bot.js";
 
 const tone = ["-re", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"];
 const base = { name: "t", ffmpeg: process.env.FFMPEG || "ffmpeg", gainDb: 0, bitrateKbps: 64 };
@@ -133,12 +136,60 @@ test("commands: /freq, /mode ssb, /squelch, /preset, /reset", () => {
   assert.deepEqual(planCommand(r, st, "status"), { status: true });
 });
 
-test("commands: definitions are bare top-level commands; /preset only with presets", () => {
-  const r = loadConfig(writeCfg(rxYaml(), "T_RX=abc\n")).mappings[0].receiver;
-  assert.deepEqual(commandDefs(r).map((d) => d.name), ["freq", "mode", "squelch", "gain", "status", "reset"]);
-  assert.deepEqual(suggest(r, "mode", "s").map((c) => c.value), ["ssb"]);
-  assert.equal(suggest(r, "mode", "").length, 5);
-  for (const d of commandDefs(r)) assert.match(d.name, /^[a-z]{1,32}$/);
+test("/scanner: one command, bare = help, text parsed into commands", () => {
+  const r = loadConfig(writeCfg(rxYaml("      presets:\n        hangout: { frequency_mhz: 146.45 }\n        weak-signal: { frequency_mhz: 144.2, mode: usb }\n"), "T_RX=abc\n")).mappings[0].receiver;
+  const st = { ...r.default };
+  assert.deepEqual(commandDefs().map((d) => d.name), ["scanner"]);
+  assert.equal(commandDefs()[0].options[0].required, false);
+  for (const s of ["", "  ", "help", "HELP", "h", "?"]) assert.deepEqual(parseScanner(r, s), { help: true }, s);
+  const cases = [
+    ["freq 146.52", { set: { freq: 146.52 } }],
+    ["f 146.520", { set: { freq: 146.52 } }],
+    ["/freq 146.52", { set: { freq: 146.52 } }],
+    ["Freq 146.52 FM", { set: { freq: 146.52, mode: "fm" } }],
+    ["freq 146.520 MHz narrow fm", { set: { freq: 146.52, mode: "fm" } }],
+    ["freq 7.2 lower sideband", { set: { freq: 7.2, mode: "lsb" } }],
+    ["freq 7.2 ssb", { set: { freq: 7.2, mode: "lsb" } }],
+    ["146.52", { set: { freq: 146.52 } }],
+    ["146.52 MHz", { set: { freq: 146.52 } }],
+    ["146.52 am", { set: { freq: 146.52, mode: "am" } }],
+    ["146520", { set: { freq: 146.52 } }],
+    ["mode F.M.", { set: { mode: "fm" } }],
+    ["mode Upper sideband", { set: { mode: "usb" } }],
+    ["mode ssb", { set: { mode: "usb" } }],
+    ["squelch -66 dB", { set: { squelch: -66 } }],
+    ["sq off", { set: { squelch: -150 } }],
+    ["gain 20", { set: { gain: 20 } }],
+    ["preset Weak-Signal", { set: { freq: 144.2, mode: "usb" } }],
+    ["hangout", { set: { freq: 146.45, mode: "fm" } }],
+    ["status", { status: true }],
+    ["st", { status: true }],
+    ["reset", { set: r.default }],
+  ];
+  for (const [text, want] of cases) assert.deepEqual(scannerPlan(r, st, text), want, text);
+  assert.match(scannerPlan(r, st, "freq").error, /needs a value/);
+  assert.match(scannerPlan(r, st, "tune to 2m").error, /couldn't read/);
+  assert.match(scannerPlan(r, st, "banana").error, /isn't a scanner command/);
+  assert.match(scannerPlan(r, st, "162.55").error, /outside the allowed bands/);
+  assert.match(scannerPlan(r, st, "mode wfm").error, /isn't one I know/);
+  assert.match(scannerPlan(r, st, "preset nope").error, /no preset/);
+});
+
+test("/scanner: help text and autocomplete", () => {
+  const r = loadConfig(writeCfg(rxYaml("      presets:\n        hangout: { frequency_mhz: 146.45 }\n"), "T_RX=abc\n")).mappings[0].receiver;
+  const h = helpText(r, { ...r.default });
+  assert.match(h, /\/scanner freq 146.52/);
+  assert.match(h, /`hangout`/);
+  assert.match(h, /144-148, 420-450, 7-7.3 MHz/);
+  assert.match(h, /Now: 📻 146.450 MHz FM/);
+  const v = (typed) => suggest(r, typed).map((c) => c.value);
+  assert.deepEqual(v("s"), ["squelch ", "status"]);
+  assert.deepEqual(v("h"), ["help", "hangout"]);
+  assert.equal(v("").length, 9); // 8 command words + 1 preset
+  assert.deepEqual(v("mode "), ["mode fm", "mode am", "mode ssb", "mode usb", "mode lsb"]);
+  assert.deepEqual(v("mode u"), ["mode usb"]);
+  assert.deepEqual(v("preset ha"), ["preset hangout"]);
+  assert.deepEqual(v("freq 146.5"), ["freq 146.5"]);
   assert.equal(describe({ freq: 146.45, mode: "fm", squelch: -66, gain: 15 }), "📻 146.450 MHz FM · squelch -66 dB · gain 15 dB");
 });
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // discord-audio-bot: stream Windows audio devices (e.g. VB-Cable outputs from an SDR program),
 // or an SDR receiver it runs itself, into Discord voice channels, one bot account per channel.
-// One-way, continuous, no UI. Receiver mappings are retuned with slash commands typed in the
-// voice channel's own text chat (/freq, /mode, /squelch, /gain, /preset, /status, /reset).
+// One-way, continuous, no UI. Receiver mappings are retuned with /scanner typed in the voice
+// channel's own text chat (/scanner freq 146.52, /scanner mode ssb, /scanner help, ...).
 //
 //   node bot.js [config.yaml]        run every mapping in the config
 //   node bot.js --list-devices       print the DirectShow audio device names ffmpeg can see
@@ -222,7 +222,7 @@ function parseReceiver(r, where, defaults) {
 
 // ---------------------------------------------------------------- receiver control
 
-// Turns one slash command into a change for receiver.py. Pure (unit-tested): returns
+// Turns one parsed command into a change for receiver.py. Pure (unit-tested): returns
 // { set: {...} }, { status: true } or { error: "..." }. `state` is the current tuning.
 function planCommand(rcv, state, name, opts = {}) {
   try {
@@ -250,7 +250,7 @@ function planCommand(rcv, state, name, opts = {}) {
       case "status":
         return { status: true };
       default:
-        return { error: `unknown command /${name}` };
+        return { error: `unknown command ${name}` };
     }
   } catch (e) {
     return { error: e.message };
@@ -266,35 +266,103 @@ function describe(s) {
   return `📻 ${s.freq.toFixed(4).replace(/0$/, "")} MHz ${s.mode.toUpperCase()} · squelch ${s.squelch} dB · gain ${s.gain} dB${level}`;
 }
 
-// All options are free text (parsed leniently above); mode and preset also autocomplete.
-function commandDefs(rcv) {
-  const defs = [
-    { name: "freq", description: "Tune the receiver",
-      options: [
-        { type: Opt.String, name: "mhz", description: "Frequency, e.g. 146.45", required: true },
-        { type: Opt.String, name: "mode", description: "Also change mode: fm, am, ssb, usb, lsb", autocomplete: true },
-      ] },
-    { name: "mode", description: "Change mode (ssb = LSB below 10 MHz, USB above)",
-      options: [{ type: Opt.String, name: "mode", description: "fm, am, ssb, usb or lsb", required: true, autocomplete: true }] },
-    { name: "squelch", description: "Set squelch in dB, e.g. -66 (off = always open)",
-      options: [{ type: Opt.String, name: "db", description: "e.g. -66, or off", required: true }] },
-    { name: "gain", description: "Set SDR gain in dB",
-      options: [{ type: Opt.String, name: "db", description: "e.g. 15", required: true }] },
-    { name: "status", description: "Show frequency, mode, squelch, gain and signal level" },
-    { name: "reset", description: "Back to the default channel and settings" },
-  ];
-  if (Object.keys(rcv.presets).length) {
-    defs.push({ name: "preset", description: "Tune to a saved preset",
-      options: [{ type: Opt.String, name: "name", description: "Preset name", required: true, autocomplete: true }] });
+// ---- the one slash command: /scanner [text]
+// Discord can't run a bare parent command once it has sub-commands, and bare /scanner must
+// show help, so it's a single command with one free-text option that we parse ourselves.
+
+const SCANNER = "scanner";
+const VERBS = {
+  freq: "freq", f: "freq", fr: "freq", frequency: "freq", tune: "freq",
+  mode: "mode", m: "mode",
+  squelch: "squelch", sq: "squelch", sql: "squelch",
+  gain: "gain", g: "gain",
+  preset: "preset", p: "preset",
+  status: "status", st: "status", s: "status", info: "status",
+  reset: "reset", default: "reset", home: "reset",
+  help: "help", h: "help", "?": "help",
+};
+
+// "/scanner <text>" -> { name, opts } for planCommand, or { help: true }.
+function parseScanner(rcv, text) {
+  const words = String(text ?? "").trim().replace(/^\/+/, "").split(/\s+/).filter(Boolean);
+  if (!words.length) return { help: true };
+  const verb = VERBS[words[0].toLowerCase()];
+  const rest = words.slice(1);
+  if (!verb) {
+    // Shortcuts: "/scanner 146.45 [fm]" and "/scanner <preset>".
+    if (findPreset(rcv.presets, words.join(" "))) return { name: "preset", opts: { name: words.join(" ") } };
+    if (/^[\d.,]/.test(words[0])) return parseScanner(rcv, `freq ${words.join(" ")}`);
+    return { error: `"${words[0]}" isn't a scanner command. Try \`/scanner help\`.` };
   }
-  return defs;
+  if (verb === "help") return { help: true };
+  if (verb === "status" || verb === "reset") return { name: verb, opts: {} };
+  if (!rest.length) return { error: `\`/scanner ${verb}\` needs a value. Try \`/scanner help\`.` };
+  const arg = rest.join(" ");
+  if (verb === "freq") {
+    // Last word(s) may be a mode: "146.45 fm", "146.450 MHz narrow fm", "7.2 lower sideband".
+    for (let k = Math.min(2, rest.length - 1); k >= 1; k--) {
+      const modeText = rest.slice(-k).join(" ");
+      try {
+        parseMode(modeText, 0);
+        return { name: "freq", opts: { mhz: rest.slice(0, -k).join(" "), mode: modeText } };
+      } catch {
+        /* not a mode */
+      }
+    }
+    return { name: "freq", opts: { mhz: arg } };
+  }
+  if (verb === "mode") return { name: "mode", opts: { mode: arg } };
+  if (verb === "preset") return { name: "preset", opts: { name: arg } };
+  return { name: verb, opts: { db: arg } };
 }
 
-// Suggestions while typing /mode or /preset.
-function suggest(rcv, command, typed) {
-  const all = command === "preset" ? Object.keys(rcv.presets) : ["fm", "am", "ssb", "usb", "lsb"];
-  const k = presetKey(typed);
-  return all.filter((v) => presetKey(v).startsWith(k)).slice(0, 25).map((v) => ({ name: v, value: v }));
+function scannerPlan(rcv, state, text) {
+  const cmd = parseScanner(rcv, text);
+  if (cmd.help || cmd.error) return cmd;
+  return planCommand(rcv, state, cmd.name, cmd.opts);
+}
+
+function helpText(rcv, state) {
+  const d = rcv.default;
+  const lines = [
+    "**/scanner** controls the radio in this channel. Last command wins.",
+    "`/scanner freq 146.52` · `/scanner freq 146.52 fm` · or just `/scanner 146.52`",
+    "`/scanner mode fm|am|ssb|usb|lsb` (ssb = LSB below 10 MHz, USB above)",
+    "`/scanner squelch -66` (`off` = always open) · `/scanner gain 15`",
+    "`/scanner status` (signal level, only you see it) · `/scanner reset` (back to default)",
+  ];
+  const presets = Object.keys(rcv.presets);
+  if (presets.length) lines.push(`\`/scanner preset <name>\`: ${presets.map((n) => `\`${n}\``).join(", ")}`);
+  lines.push(`Allowed: ${bandList(rcv.bands)} MHz. Default: ${d.freq} MHz ${d.mode.toUpperCase()}, squelch ${d.squelch} dB.`);
+  if (state) lines.push(`Now: ${describe(state)}`);
+  return lines.join("\n");
+}
+
+function commandDefs() {
+  return [{
+    name: SCANNER,
+    description: "Control the radio in this channel (/scanner help)",
+    options: [{ type: Opt.String, name: "command", description: "e.g. freq 146.45 · mode fm · squelch -66 · status · help", required: false, autocomplete: true, max_length: 100 }],
+  }];
+}
+
+// Autocomplete for the free-text option: command words, then modes or preset names.
+function suggest(rcv, typed) {
+  const s = String(typed ?? "").replace(/^\s+/, "");
+  const words = s.split(/\s+/);
+  const opt = (v) => ({ name: v, value: v });
+  const presets = Object.keys(rcv.presets);
+  if (words.length <= 1) {
+    const k = presetKey(words[0]);
+    const verbs = ["freq ", "mode ", "squelch ", "gain ", ...(presets.length ? ["preset "] : []), "status", "reset", "help"];
+    return [...verbs, ...presets].filter((v) => presetKey(v).startsWith(k)).slice(0, 25).map(opt);
+  }
+  const verb = VERBS[words[0].toLowerCase()];
+  const head = `${words[0]} `;
+  const k = presetKey(words.slice(1).join(" "));
+  const list = verb === "mode" ? ["fm", "am", "ssb", "usb", "lsb"] : verb === "preset" ? presets : verb === "squelch" ? ["-66", "-70", "-80", "off"] : [];
+  const hits = list.filter((v) => presetKey(v).startsWith(k)).slice(0, 25).map((v) => opt(head + v));
+  return hits.length ? hits : [opt(s.slice(0, 100))];
 }
 
 // The service runs radioconda's python.exe without "activating" it. Put its DLL folders on
@@ -543,7 +611,7 @@ class Bridge {
   async registerCommands() {
     try {
       const guild = await this.client.guilds.fetch(this.guildId);
-      await guild.commands.set(commandDefs(this.m.receiver));
+      await guild.commands.set(commandDefs()); // replaces any older command set
       log(this.m.name, "slash commands registered");
     } catch (e) {
       const hint = e.code === 50001 ? " (re-invite the bot with the applications.commands scope; see README)" : "";
@@ -552,9 +620,9 @@ class Bridge {
   }
 
   async onInteraction(i) {
-    if (i.guildId !== this.guildId) return;
+    if (i.guildId !== this.guildId || i.commandName !== SCANNER) return;
     if (i.isAutocomplete()) {
-      await i.respond(suggest(this.m.receiver, i.commandName, i.options.getFocused()));
+      await i.respond(suggest(this.m.receiver, i.options.getFocused()));
       return;
     }
     if (!i.isChatInputCommand()) return;
@@ -562,14 +630,17 @@ class Bridge {
       await i.reply({ content: `Use this in <#${this.m.channelId}>.`, flags: MessageFlags.Ephemeral });
       return;
     }
-    const name = i.commandName;
-    const opts = Object.fromEntries(i.options.data.map((o) => [o.name, o.value]));
-    const plan = planCommand(this.m.receiver, this.rxState, name, opts);
+    const text = i.options.getString("command") ?? "";
+    const plan = scannerPlan(this.m.receiver, this.rxState, text);
+    if (plan.help) {
+      await i.reply({ content: helpText(this.m.receiver, this.rxState), flags: MessageFlags.Ephemeral });
+      return;
+    }
     if (plan.error) {
       await i.reply({ content: `⚠️ ${plan.error}`, flags: MessageFlags.Ephemeral });
       return;
     }
-    // Changes are public (everyone in the channel sees who retuned it); /status is just for you.
+    // Changes are public (everyone in the channel sees who retuned it); status is just for you.
     await i.deferReply(plan.status ? { flags: MessageFlags.Ephemeral } : {});
     const rx = this.source?.rx;
     if (!rx) {
@@ -589,7 +660,7 @@ class Bridge {
       return;
     }
     if (!plan.status) {
-      log(this.m.name, `/${name} by ${i.user.tag}: ${describe(reply.state)}`);
+      log(this.m.name, `/scanner ${text} by ${i.user.tag}: ${describe(reply.state)}`);
       this.armIdleRevert();
     }
     await i.editReply(describe(reply.state));
@@ -760,7 +831,10 @@ async function main() {
   }
 }
 
-export { commandDefs, describe, ffmpegArgs, loadConfig, parseDb, parseDshowDevices, parseFreq, parseMode, planCommand, startSource, suggest };
+export {
+  commandDefs, describe, ffmpegArgs, helpText, loadConfig, parseDb, parseDshowDevices, parseFreq, parseMode,
+  parseScanner, planCommand, scannerPlan, startSource, suggest,
+};
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   main().catch((e) => {

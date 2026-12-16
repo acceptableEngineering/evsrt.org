@@ -6,7 +6,7 @@ number of mappings, all from one YAML config. No UI. Each mapping's source is ei
 - a **Windows audio device** (e.g. a VB-Cable output fed by an SDR program), or
 - a **receiver** the bot runs itself: an SDR (Airspy Mini) demodulated by `receiver.py`
   (FM / AM / SSB), which anyone in the voice channel's text chat can retune with slash
-  commands like `/freq 146.52` and `/mode ssb`. See [Receiver mappings](#receiver-mappings).
+  `/scanner freq 146.52` or `/scanner mode ssb`. See [Receiver mappings](#receiver-mappings).
 
 - **DAVE (Discord's voice E2EE) is supported** through `@discordjs/voice` 0.19.2, which ships
   `@snazzah/davey` and enables DAVE by default. Nothing to configure.
@@ -90,7 +90,7 @@ device → channel mapping; each mapping gets its own bot.
 4. **Invite it to your server**
    - Left menu → **OAuth2** → **OAuth2 URL Generator**.
    - Scopes: tick **bot**, and also **applications.commands** if this bot will run a
-     [receiver mapping](#receiver-mappings) (that's what lets it add `/freq` etc.).
+     [receiver mapping](#receiver-mappings) (that's what lets it add the `/scanner` command).
    - Bot Permissions: tick **View Channels**, **Connect**, **Speak**. Nothing else is needed.
    - Integration type: **Guild Install**.
    - Copy the generated URL at the bottom, open it in a browser, pick your server →
@@ -146,24 +146,32 @@ Airspy Mini -> receiver.py (SoapySDR -> tune -> filter -> squelch -> FM/AM/SSB d
 People in the voice channel's text chat control it. Every voice channel has a built-in text
 chat (the speech-bubble icon), and the bot takes commands **only there**; anywhere else it
 answers "use this in #channel". There's no locking: the last command wins. Changes are posted
-publicly, so everyone sees who retuned it. `/status` replies only to whoever asked.
+publicly, so everyone sees who retuned it. Help and status reply only to whoever asked.
 
-| command                 | does                                                                        |
-|-------------------------|-----------------------------------------------------------------------------|
-| `/freq <MHz> [mode]`    | tune; must be inside `bands_mhz`                                            |
-| `/mode <mode>`          | `fm`, `am`, `ssb`, `usb`, `lsb` (`ssb` = LSB below 10 MHz, USB above)       |
-| `/squelch <dB>`         | threshold, e.g. `-66`; `off` = always open                                  |
-| `/gain <dB>`            | SDR gain (Airspy 0..45)                                                     |
-| `/preset <name>`        | jump to a preset from the config (only exists when presets are configured) |
-| `/status`               | frequency, mode, squelch, gain, live signal level, squelch open/closed      |
-| `/reset`                | back to the config's default                                                |
+It's one command, `/scanner`, followed by free text. (One command rather than `/freq` etc., so
+it can't collide with other bots' commands. Discord can't run a bare command that has
+sub-commands, so the text after `/scanner` is parsed by the bot; it autocompletes as you type.)
+
+| type                              | does                                                                 |
+|-----------------------------------|----------------------------------------------------------------------|
+| `/scanner` or `/scanner help`     | help: commands, presets, allowed bands, current setting              |
+| `/scanner freq 146.52 [mode]`     | tune; must be inside `bands_mhz`. Shortcut: `/scanner 146.52 [mode]` |
+| `/scanner mode <mode>`            | `fm`, `am`, `ssb`, `usb`, `lsb` (`ssb` = LSB below 10 MHz, USB above) |
+| `/scanner squelch -66`            | threshold in dB; `off` = always open                                 |
+| `/scanner gain 15`                | SDR gain in dB (Airspy 0..45)                                        |
+| `/scanner preset <name>`          | jump to a config preset. Shortcut: `/scanner <name>`                 |
+| `/scanner status`                 | frequency, mode, squelch, gain, live signal level, open/squelched    |
+| `/scanner reset`                  | back to the config's default                                         |
+
+Short forms work too: `f` = freq, `m` = mode, `sq` = squelch, `g` = gain, `p` = preset,
+`st` = status.
 
 Input is forgiving: `146.45`, `146.450`, `146.45 MHz`, `146450` (kHz) and `146450000` (Hz) are
 all the same frequency; `fm`, `FM`, `F.M.`, `nfm` are all FM; `-66`, `-66 dB`, `66` are all
 -66 dB squelch; preset names ignore case. Anything it can't read gets a reply only the sender
 sees, with an example.
 
-**Squelch level.** `/status` shows the live signal level in dB (channel power, dBFS). With the
+**Squelch level.** `/scanner status` shows the live signal level in dB (channel power, dBFS). With the
 channel quiet, note the level, then set squelch a few dB above it. The default -66 is a
 starting point and may need a few dB either way.
 
@@ -188,10 +196,10 @@ whole service goes back to the config's default.
 4. **Configure** the mapping in `config.yaml` (see the `radio` example in
    `config.example.yaml`): set `python:` to the full path of radioconda's `python.exe`, and the
    bot's `channel_id` / `token_env` like any mapping.
-5. **Allow slash commands**: re-run the bot's invite URL with the **applications.commands**
+5. **Allow the `/scanner` command**: re-run the bot's invite URL with the **applications.commands**
    scope added (Discord setup step 4). It replaces the old authorization; nothing else changes.
    The bot registers its commands for your server when it starts; the log says
-   `slash commands registered`.
+   `slash commands registered` (this also removes any commands an older version registered).
 6. `npm start` to try it, then `Restart-Service DiscordAudioBot`.
 
 ## Config
@@ -219,11 +227,11 @@ mappings. After editing the config: `Restart-Service DiscordAudioBot`.
 | `python`          | `python`          | full path to radioconda's `python.exe`                           |
 | `device`          | `driver=airspy`   | SoapySDR device args (`receiver.py --probe`); add `,serial=…` to pick one of several |
 | `sample_rate`     | `3000000`         | SDR rate; Airspy Mini: 3000000 or 6000000                        |
-| `frequency_mhz`   | `146.45`          | default channel; `/reset` returns here                           |
+| `frequency_mhz`   | `146.45`          | default channel; `/scanner reset` returns here                          |
 | `mode`            | `fm`              | `fm`, `am`, `ssb`, `usb`, `lsb`                                  |
 | `squelch_db`      | `-66`             | -150..0, or `off`                                                |
 | `gain_db`         | `15`              | SDR gain                                                         |
-| `bands_mhz`       | 2 m, 1.25 m, 70 cm | `[low, high]` pairs; `/freq` refuses anything outside them      |
+| `bands_mhz`       | 2 m, 1.25 m, 70 cm | `[low, high]` pairs; `/scanner freq` refuses anything outside them|
 | `presets`         | none              | `name: { frequency_mhz, mode, squelch_db }`, up to 25            |
 | `idle_revert_min` | `0`               | go back to the default after this many minutes without a change; 0 = never. Posts a notice (needs **Send Messages** in the channel) |
 | `deemphasis_us`   | `530`             | FM de-emphasis time constant; 0 = off                            |
@@ -246,15 +254,16 @@ machine; neither file is in git.
 - **Choppy audio**: raise `max_latency_ms` (e.g. 800); check the logs for "skipped … to stay live".
 - **`could not register slash commands: Missing Access`**: the bot was invited without the
   **applications.commands** scope; re-invite it (Discord setup step 4). Audio still works meanwhile.
-- **Slash commands don't show up**: they appear only in the receiver's voice-channel text chat
-  after the log says `slash commands registered`; restart Discord (Ctrl+R) if the menu is stale.
+- **`/scanner` doesn't show up**: it appears once the log says `slash commands registered`;
+  restart Discord (Ctrl+R) if the menu is stale. It only works in the receiver's voice-channel
+  text chat.
 - **`receiver failed: ... No module named 'SoapySDR'` / `DLL load failed`**: `python:` isn't
   radioconda's `python.exe`, or isn't a full path.
 - **`receiver failed: RuntimeError: Unable to open ... device`, or `--probe` finds nothing**:
   another program has the SDR open (SDRTrunk still running?).
 - **`SDR overflow`** in the log: the PC fell behind; use `sample_rate: 3000000`.
-- **Silence on a busy channel**: squelch too high; compare `/status`'s signal level to the
-  squelch, or `/squelch off` to hear the raw channel.
+- **Silence on a busy channel**: squelch too high; compare `/scanner status`'s signal level to
+  the squelch, or `/scanner squelch off` to hear the raw channel.
 
 ## Tests
 
