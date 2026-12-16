@@ -265,7 +265,8 @@ class SoapySource:
             elif sr.ret == -4:  # SOAPY_SDR_OVERFLOW: we fell behind; samples were lost, carry on
                 self.overflows += 1
                 if self.overflows in (1, 10, 100) or self.overflows % 1000 == 0:
-                    log(f"SDR overflow #{self.overflows} (CPU too slow or USB busy)")
+                    # SoapySDR already printed a bare "O"; start a fresh line after it
+                    log(f"\nSDR overflow #{self.overflows} (samples dropped: CPU too slow or USB busy)")
             elif sr.ret == -1:  # timeout
                 raise RuntimeError("SDR stopped delivering samples")
             else:

@@ -350,6 +350,9 @@ function planCommand(rcv, state, name, opts = {}) {
 const toRx = (set) => (set.freq === undefined ? set : { ...set, freq: Math.round(set.freq * 1e6) });
 const fromRx = (s) => ({ ...s, freq: s.freq / 1e6 });
 
+// Log lines skip the emoji: the Windows console/service log shows it as "??".
+const plain = (s) => describe(s).replace(/^\S+ /, "");
+
 function describe(s) {
   const level = s.level === undefined ? "" : ` · signal ${s.level.toFixed(1)} dB (${s.open ? "open" : "squelched"})`;
   return `📻 ${s.freq.toFixed(4).replace(/0$/, "")} MHz ${s.mode.toUpperCase()} · squelch ${s.squelch} dB · gain ${s.gain} dB${level}`;
@@ -503,7 +506,7 @@ class RxProcess {
     if (msg.fatal) log(this.name, `receiver failed: ${msg.fatal}`);
     if (msg.ready) {
       this.ready = true;
-      log(this.name, `receiver up: ${describe(fromRx(msg.state))}`);
+      log(this.name, `receiver up: ${plain(fromRx(msg.state))}`);
     }
     if (msg.id === undefined) return;
     const p = this.pending.get(msg.id);
@@ -759,7 +762,7 @@ class Bridge {
       return;
     }
     if (!plan.status) {
-      log(this.m.name, `/scanner ${text} by ${i.user.tag}: ${describe(reply.state)}`);
+      log(this.m.name, `/scanner ${text} by ${i.user.tag}: ${plain(reply.state)}`);
       this.armIdleRevert();
     }
     await i.editReply(describe(reply.state));
@@ -795,7 +798,7 @@ class Bridge {
     try {
       const reply = await this.source?.rx?.request({ cmd: "set", ...d });
       if (reply?.state) this.keepState(reply.state);
-      log(this.m.name, `scheduled reset: ${reply?.ok ? describe(reply.state) : `failed (${reply?.error ?? "receiver not running"}); applies on restart`}`);
+      log(this.m.name, `scheduled reset: ${reply?.ok ? plain(reply.state) : `failed (${reply?.error ?? "receiver not running"}); applies on restart`}`);
     } catch (e) {
       log(this.m.name, `scheduled reset: ${e.message}; applies on restart`);
     }
