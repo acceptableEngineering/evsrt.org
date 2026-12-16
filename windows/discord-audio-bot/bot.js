@@ -505,23 +505,26 @@ class RxProcess {
       this.ready = true;
       log(this.name, `receiver up: ${describe(fromRx(msg.state))}`);
     }
-    const p = msg.id !== undefined && this.pending.get(msg.id);
-    if (p) {
-      this.pending.delete(msg.id);
-      clearTimeout(p.timer);
-      p.resolve(msg.state ? { ...msg, state: fromRx(msg.state) } : msg);
-    }
+    if (msg.id === undefined) return;
+    const p = this.pending.get(msg.id);
+    if (!p) return;
+    this.pending.delete(msg.id);
+    clearTimeout(p.timer);
+    const ms = Date.now() - p.sent;
+    if (ms > 1000) log(this.name, `receiver took ${ms} ms to answer (queued ${msg.queued_ms ?? "?"} ms in receiver)`);
+    p.resolve(msg.state ? { ...msg, state: fromRx(msg.state), ms } : { ...msg, ms });
   }
 
-  request(cmd, timeoutMs = 2000) {
+  request(cmd, timeoutMs = 15000) {
     return new Promise((resolve, reject) => {
       if (this.proc.exitCode !== null || !this.proc.stdin.writable) return reject(new Error("receiver not running"));
       const id = this.nextId++;
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        log(this.name, `receiver never answered command #${id} (${timeoutMs / 1000} s)`);
         reject(new Error("receiver did not answer"));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, sent: Date.now() });
       this.proc.stdin.write(`${JSON.stringify({ id, ...toRx(cmd) })}\n`);
     });
   }
@@ -742,7 +745,10 @@ class Bridge {
     }
     let reply;
     try {
-      reply = await rx.request(plan.status ? { cmd: "status" } : { cmd: "set", ...plan.set });
+      const pending = rx.request(plan.status ? { cmd: "status" } : { cmd: "set", ...plan.set });
+      // Normally answered in milliseconds; if not, say so and fill in the result when it comes.
+      const slow = setTimeout(() => i.editReply("⏳ Sent to the receiver, waiting for it to confirm…").catch(() => {}), 2500);
+      reply = await pending.finally(() => clearTimeout(slow));
     } catch (e) {
       await i.editReply(`⚠️ ${e.message}; try again in a few seconds.`);
       return;

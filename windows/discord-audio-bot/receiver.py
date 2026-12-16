@@ -387,28 +387,35 @@ class Receiver:
 
 
 def control_reader(q):
-    for line in sys.stdin:
-        line = line.strip()
+    # readline() on the binary stream: returns each line as soon as it arrives, no read-ahead.
+    stdin = sys.stdin.buffer
+    while True:
+        raw = stdin.readline()
+        if not raw:
+            break
+        line = raw.decode("utf-8", "replace").strip()
         if line:
-            q.put(line)
+            q.put((time.monotonic(), line))
     q.put(None)  # EOF: the bot is gone
 
 
-def handle(rx, line):
+def handle(rx, line, received=None):
     try:
         msg = json.loads(line)
     except ValueError:
         emit({"ok": False, "error": "bad JSON"})
         return
     mid = msg.get("id")
+    # queued_ms: how long the command waited for the audio loop (diagnostics for slow replies)
+    waited = round((time.monotonic() - received) * 1000) if received else 0
     try:
         if msg.get("cmd") == "set":
             rx.apply(msg)
         elif msg.get("cmd") != "status":
             raise ValueError(f"unknown cmd {msg.get('cmd')!r}")
-        emit({"id": mid, "ok": True, "state": rx.state()})
+        emit({"id": mid, "ok": True, "state": rx.state(), "queued_ms": waited})
     except Exception as e:  # a bad command must never take the audio down
-        emit({"id": mid, "ok": False, "error": str(e), "state": rx.state()})
+        emit({"id": mid, "ok": False, "error": str(e), "state": rx.state(), "queued_ms": waited})
 
 
 def probe():
@@ -466,11 +473,11 @@ def main(argv=None):
     try:
         while True:
             while not q.empty():
-                line = q.get_nowait()
-                if line is None:
+                item = q.get_nowait()
+                if item is None:
                     log("control pipe closed; exiting")
                     return 0
-                handle(rx, line)
+                handle(rx, item[1], item[0])
             audio = rx.chan.process(src.read())
             out.write((np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
             out.flush()
