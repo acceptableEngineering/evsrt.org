@@ -1,17 +1,22 @@
 #!/usr/bin/env node
-// discord-audio-bot: stream Windows audio devices (e.g. VB-Cable outputs fed by SDRTrunk)
-// into Discord voice channels, one bot account per channel. One-way, continuous, no UI.
+// discord-audio-bot: stream Windows audio devices (e.g. VB-Cable outputs from an SDR program),
+// or an SDR receiver it runs itself, into Discord voice channels, one bot account per channel.
+// One-way, continuous, no UI. Receiver mappings are retuned with slash commands typed in the
+// voice channel's own text chat (/freq, /mode, /squelch, /gain, /preset, /status, /reset).
 //
 //   node bot.js [config.yaml]        run every mapping in the config
 //   node bot.js --list-devices       print the DirectShow audio device names ffmpeg can see
 //
 // Audio path per mapping:
-//   ffmpeg (dshow capture -> 48 kHz stereo Opus, 20 ms frames, Ogg) -> Ogg demux -> latency cap
-//   -> @discordjs/voice player -> voice connection (DAVE E2EE via @snazzah/davey, on by default)
+//   device:   ffmpeg (dshow capture -> 48 kHz stereo Opus, 20 ms frames, Ogg)
+//   receiver: receiver.py (SDR -> demod -> 24 kHz PCM) -> ffmpeg (-> same Opus/Ogg)
+//   then: Ogg demux -> latency cap -> @discordjs/voice player -> voice connection
+//         (DAVE E2EE via @snazzah/davey, on by default)
 
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -25,12 +30,25 @@ import {
   entersState,
   joinVoiceChannel,
 } from "@discordjs/voice";
-import { ChannelType, Client, Events, GatewayIntentBits, PermissionFlagsBits } from "discord.js";
+import {
+  ApplicationCommandOptionType as Opt,
+  ChannelType,
+  Client,
+  Events,
+  GatewayIntentBits,
+  MessageFlags,
+  PermissionFlagsBits,
+} from "discord.js";
 import prism from "prism-media";
 import YAML from "yaml";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FRAME_MS = 20; // Discord voice frame size; ffmpeg must emit exactly this
+const RECEIVER_PY = resolve(HERE, "receiver.py");
+const RX_RATE = 24000; // receiver.py's PCM output rate
+const MODES = ["fm", "am", "usb", "lsb"];
+const SQUELCH_RANGE = [-150, 0];
+const DEFAULT_BANDS = [[144, 148], [222, 225], [420, 450]]; // 2 m, 1.25 m, 70 cm
 
 const log = (who, msg) => console.log(`${new Date().toISOString()} [${who}] ${msg}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -61,7 +79,8 @@ function loadConfig(path) {
     const name = String(m.name ?? `mapping-${i + 1}`);
     const channelId = String(m.channel_id ?? "").trim();
     if (!/^\d{15,22}$/.test(channelId)) throw new Error(`${where}: channel_id must be a numeric voice channel ID (quote it)`);
-    if (!m.device && !m.ffmpeg_input) throw new Error(`${where}: set device (DirectShow name) or ffmpeg_input`);
+    if (m.receiver && (m.device || m.ffmpeg_input)) throw new Error(`${where}: set either device or receiver, not both`);
+    if (!m.device && !m.ffmpeg_input && !m.receiver) throw new Error(`${where}: set device (DirectShow name), receiver, or ffmpeg_input`);
     if (!m.token_env) throw new Error(`${where}: token_env (name of the env var holding this bot's token) is required`);
     const token = process.env[m.token_env];
     if (!token) throw new Error(`${where}: env var ${m.token_env} is empty (put it in .env next to the config)`);
@@ -83,9 +102,277 @@ function loadConfig(path) {
       bitrateKbps: Number(m.bitrate_kbps ?? defaults.bitrate_kbps),
       maxLatencyMs: Number(m.max_latency_ms ?? defaults.max_latency_ms),
       ffmpeg: String(m.ffmpeg ?? defaults.ffmpeg),
+      receiver: m.receiver ? parseReceiver(m.receiver, `${where}.receiver`, defaults) : null,
     };
   });
   return { guildId, mappings };
+}
+
+// ---- lenient input parsing (people type these in Discord: be forgiving, be clear when not)
+
+// "146.45", "146.450", "146.45 MHz", "146,45", "146450 kHz", "146450" (kHz), "146450000" (Hz),
+// "1.2 GHz" -> MHz. Throws with an example when it can't make sense of it.
+function parseFreq(input) {
+  const raw = String(input ?? "").trim();
+  let s = raw.toLowerCase().replace(/(\d)\s+(?=[a-z])/, "$1"); // "146.45 MHz"; "146 45" stays invalid
+  s = (s.match(/,/g) ?? []).length > 1 ? s.replaceAll(",", "") : s.replace(",", "."); // 146,450,000 | 146,45
+  const m = s.match(/^(\d+(?:\.\d*)?|\.\d+)(ghz|g|mhz|m|khz|k|hz)?$/);
+  if (!m) throw new Error(`couldn't read "${raw}" as a frequency; try something like 146.45`);
+  let v = Number(m[1]);
+  const unit = m[2] ?? "";
+  if (unit === "ghz" || unit === "g") v *= 1e3;
+  else if (unit === "khz" || unit === "k") v /= 1e3;
+  else if (unit === "hz") v /= 1e6;
+  else if (!unit && v >= 1e6) v /= 1e6; // bare Hz: 146450000
+  else if (!unit && v >= 3e3) v /= 1e3; // bare kHz: 146450
+  if (!(v > 0)) throw new Error(`couldn't read "${raw}" as a frequency; try something like 146.45`);
+  return Math.round(v * 1e6) / 1e6;
+}
+
+// "fm", "FM", "F.M.", "nfm", "Narrow FM", "a.m.", "SSB", "upper", "Lower sideband" ...
+// "ssb" is the ham convention: LSB below 10 MHz, USB above.
+function parseMode(input, mhz) {
+  const s = String(input ?? "").toLowerCase().replace(/[^a-z]/g, "");
+  const m = {
+    fm: "fm", nfm: "fm", narrowfm: "fm", fmn: "fm", nbfm: "fm",
+    am: "am",
+    usb: "usb", upper: "usb", uppersideband: "usb", u: "usb",
+    lsb: "lsb", lower: "lsb", lowersideband: "lsb", l: "lsb",
+    ssb: "ssb", sideband: "ssb", singlesideband: "ssb",
+  }[s];
+  if (!m) throw new Error(`mode "${String(input ?? "").trim()}" isn't one I know; use fm, am, ssb, usb or lsb`);
+  return m === "ssb" ? (mhz < 10 ? "lsb" : "usb") : m;
+}
+
+// "-66", "-66 dB", "−66" (Unicode minus), "66" (squelch only: read as -66), "off"/"open" (squelch).
+function parseDb(input, what) {
+  const raw = String(input ?? "").trim();
+  const s = raw.toLowerCase().replace(/[\u2212\u2013\u2014]/g, "-").replace(/\s+/g, "").replace(/db$/, "");
+  if (what === "squelch" && /^(off|open|none|min)$/.test(s)) return SQUELCH_RANGE[0];
+  if (!/^[-+]?(\d+(\.\d*)?|\.\d+)$/.test(s)) throw new Error(`couldn't read "${raw}" as ${what} in dB; try ${what === "squelch" ? "-66" : "15"}`);
+  let v = Number(s);
+  if (what === "squelch") {
+    if (v > 0) v = -v; // squelch thresholds are negative; "66" means -66
+    if (v < SQUELCH_RANGE[0]) throw new Error(`squelch must be ${SQUELCH_RANGE[0]}..${SQUELCH_RANGE[1]} dB (off = always open)`);
+  } else if (v < 0) {
+    throw new Error("gain must be 0 dB or more");
+  }
+  return v;
+}
+
+const presetKey = (s) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+const findPreset = (presets, name) => Object.keys(presets).find((k) => presetKey(k) === presetKey(name));
+
+const inBands = (bands, mhz) => bands.some(([lo, hi]) => mhz >= lo && mhz <= hi);
+const bandList = (bands) => bands.map(([lo, hi]) => `${lo}-${hi}`).join(", ");
+
+function parseReceiver(r, where, defaults) {
+  const bands = r.bands_mhz ?? DEFAULT_BANDS;
+  if (!Array.isArray(bands) || !bands.length) throw new Error(`${where}.bands_mhz: list of [low, high] MHz pairs`);
+  for (const b of bands) {
+    if (!Array.isArray(b) || b.length !== 2 || !(Number(b[0]) < Number(b[1]))) {
+      throw new Error(`${where}.bands_mhz: each band is [low, high] in MHz, low < high (got ${JSON.stringify(b)})`);
+    }
+  }
+  const bandsN = bands.map(([lo, hi]) => [Number(lo), Number(hi)]);
+  const squelch = (v, w) => {
+    try {
+      return parseDb(v, "squelch");
+    } catch (e) {
+      throw new Error(`${w}: squelch_db: ${e.message}`);
+    }
+  };
+  const tuning = (t, w) => {
+    let freq, mode;
+    try {
+      freq = parseFreq(t.frequency_mhz);
+      mode = parseMode(t.mode ?? "fm", freq);
+    } catch (e) {
+      throw new Error(`${w}: ${e.message}`);
+    }
+    if (!inBands(bandsN, freq)) throw new Error(`${w}: frequency_mhz ${t.frequency_mhz} is not inside bands_mhz (${bandList(bandsN)})`);
+    const out = { freq, mode };
+    if (t.squelch_db !== undefined) out.squelch = squelch(t.squelch_db, w);
+    return out;
+  };
+  const def = tuning({ frequency_mhz: 146.45, mode: "fm", ...r }, where);
+  const gain = Number(r.gain_db ?? 15);
+  if (!Number.isFinite(gain) || gain < 0) throw new Error(`${where}: gain_db must be a number >= 0`);
+  const presets = {};
+  for (const [name, p] of Object.entries(r.presets ?? {})) {
+    if (!/^[a-z0-9_-]{1,32}$/i.test(name)) throw new Error(`${where}.presets: name "${name}" must be letters, digits, - or _ (max 32)`);
+    if (findPreset(presets, name)) throw new Error(`${where}.presets: "${name}" clashes with another preset name`);
+    presets[name] = tuning(p ?? {}, `${where}.presets.${name}`);
+  }
+  if (Object.keys(presets).length > 25) throw new Error(`${where}.presets: Discord allows at most 25`);
+  const idle = Number(r.idle_revert_min ?? 0);
+  if (!Number.isFinite(idle) || idle < 0) throw new Error(`${where}: idle_revert_min must be >= 0 (0 = off)`);
+  return {
+    device: String(r.device ?? "driver=airspy"),
+    sampleRate: Number(r.sample_rate ?? 3000000),
+    deemphUs: Number(r.deemphasis_us ?? 530),
+    python: String(r.python ?? defaults.python ?? (process.platform === "win32" ? "python" : "python3")),
+    bands: bandsN,
+    presets,
+    idleRevertMin: idle,
+    default: { freq: def.freq, mode: def.mode, squelch: squelch(r.squelch_db ?? -66, where), gain },
+    synth: r.synth ? String(r.synth) : null, // tests only: receiver.py --synth
+  };
+}
+
+// ---------------------------------------------------------------- receiver control
+
+// Turns one slash command into a change for receiver.py. Pure (unit-tested): returns
+// { set: {...} }, { status: true } or { error: "..." }. `state` is the current tuning.
+function planCommand(rcv, state, name, opts = {}) {
+  try {
+    switch (name) {
+      case "freq": {
+        const mhz = parseFreq(opts.mhz);
+        if (!inBands(rcv.bands, mhz)) return { error: `${mhz} MHz is outside the allowed bands (${bandList(rcv.bands)} MHz)` };
+        const set = { freq: mhz };
+        if (opts.mode) set.mode = parseMode(opts.mode, mhz);
+        return { set };
+      }
+      case "mode":
+        return { set: { mode: parseMode(opts.mode, state.freq) } };
+      case "squelch":
+        return { set: { squelch: parseDb(opts.db, "squelch") } };
+      case "gain":
+        return { set: { gain: parseDb(opts.db, "gain") } };
+      case "preset": {
+        const key = findPreset(rcv.presets, opts.name);
+        if (!key) return { error: `no preset "${opts.name}" (have: ${Object.keys(rcv.presets).join(", ") || "none"})` };
+        return { set: { ...rcv.presets[key] } };
+      }
+      case "reset":
+        return { set: { ...rcv.default } };
+      case "status":
+        return { status: true };
+      default:
+        return { error: `unknown command /${name}` };
+    }
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+// receiver.py speaks Hz; everything on this side (config, commands, messages) is MHz.
+const toRx = (set) => (set.freq === undefined ? set : { ...set, freq: Math.round(set.freq * 1e6) });
+const fromRx = (s) => ({ ...s, freq: s.freq / 1e6 });
+
+function describe(s) {
+  const level = s.level === undefined ? "" : ` · signal ${s.level.toFixed(1)} dB (${s.open ? "open" : "squelched"})`;
+  return `📻 ${s.freq.toFixed(4).replace(/0$/, "")} MHz ${s.mode.toUpperCase()} · squelch ${s.squelch} dB · gain ${s.gain} dB${level}`;
+}
+
+// All options are free text (parsed leniently above); mode and preset also autocomplete.
+function commandDefs(rcv) {
+  const defs = [
+    { name: "freq", description: "Tune the receiver",
+      options: [
+        { type: Opt.String, name: "mhz", description: "Frequency, e.g. 146.45", required: true },
+        { type: Opt.String, name: "mode", description: "Also change mode: fm, am, ssb, usb, lsb", autocomplete: true },
+      ] },
+    { name: "mode", description: "Change mode (ssb = LSB below 10 MHz, USB above)",
+      options: [{ type: Opt.String, name: "mode", description: "fm, am, ssb, usb or lsb", required: true, autocomplete: true }] },
+    { name: "squelch", description: "Set squelch in dB, e.g. -66 (off = always open)",
+      options: [{ type: Opt.String, name: "db", description: "e.g. -66, or off", required: true }] },
+    { name: "gain", description: "Set SDR gain in dB",
+      options: [{ type: Opt.String, name: "db", description: "e.g. 15", required: true }] },
+    { name: "status", description: "Show frequency, mode, squelch, gain and signal level" },
+    { name: "reset", description: "Back to the default channel and settings" },
+  ];
+  if (Object.keys(rcv.presets).length) {
+    defs.push({ name: "preset", description: "Tune to a saved preset",
+      options: [{ type: Opt.String, name: "name", description: "Preset name", required: true, autocomplete: true }] });
+  }
+  return defs;
+}
+
+// Suggestions while typing /mode or /preset.
+function suggest(rcv, command, typed) {
+  const all = command === "preset" ? Object.keys(rcv.presets) : ["fm", "am", "ssb", "usb", "lsb"];
+  const k = presetKey(typed);
+  return all.filter((v) => presetKey(v).startsWith(k)).slice(0, 25).map((v) => ({ name: v, value: v }));
+}
+
+// The service runs radioconda's python.exe without "activating" it. Put its DLL folders on
+// PATH the way activation would, or SoapySDR/numpy fail with "DLL load failed".
+function condaEnv(python) {
+  if (process.platform !== "win32" || !isAbsolute(python)) return process.env;
+  const root = dirname(python);
+  const dirs = [root, "Library\\mingw-w64\\bin", "Library\\usr\\bin", "Library\\bin", "Scripts"].map((d, i) => (i ? join(root, d) : d));
+  const key = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+  return { ...process.env, [key]: [...dirs, process.env[key] ?? ""].join(";") };
+}
+
+// Runs receiver.py and talks to it: PCM on stdout, JSON lines on stdin/stderr.
+class RxProcess {
+  constructor(name, rcv, state) {
+    this.name = name;
+    this.pending = new Map();
+    this.nextId = 1;
+    this.ready = false;
+    const args = [
+      "-u", RECEIVER_PY,
+      "--device", rcv.device, "--rate", String(rcv.sampleRate),
+      "--freq", String(state.freq), "--mode", state.mode,
+      "--squelch", String(state.squelch), "--gain", String(state.gain),
+      "--deemph-us", String(rcv.deemphUs),
+      ...(rcv.synth ? ["--synth", rcv.synth] : []),
+    ];
+    this.proc = spawn(rcv.python, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: condaEnv(rcv.python) });
+    this.proc.stdin.on("error", () => {}); // receiver gone; 'close' handles it
+    this.proc.on("error", (e) => log(name, `could not start receiver (${rcv.python}): ${e.message}`));
+    this.proc.on("close", () => {
+      for (const p of this.pending.values()) p.reject(new Error("receiver stopped"));
+      this.pending.clear();
+    });
+    createInterface({ input: this.proc.stderr }).on("line", (line) => this.onLine(line));
+  }
+
+  onLine(line) {
+    if (!line.startsWith("@@ ")) {
+      if (line.trim()) log(this.name, `receiver: ${line.trim()}`);
+      return;
+    }
+    let msg;
+    try {
+      msg = JSON.parse(line.slice(3));
+    } catch {
+      return;
+    }
+    if (msg.fatal) log(this.name, `receiver failed: ${msg.fatal}`);
+    if (msg.ready) {
+      this.ready = true;
+      log(this.name, `receiver up: ${describe(fromRx(msg.state))}`);
+    }
+    const p = msg.id !== undefined && this.pending.get(msg.id);
+    if (p) {
+      this.pending.delete(msg.id);
+      clearTimeout(p.timer);
+      p.resolve(msg.state ? { ...msg, state: fromRx(msg.state) } : msg);
+    }
+  }
+
+  request(cmd, timeoutMs = 2000) {
+    return new Promise((resolve, reject) => {
+      if (this.proc.exitCode !== null || !this.proc.stdin.writable) return reject(new Error("receiver not running"));
+      const id = this.nextId++;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error("receiver did not answer"));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.proc.stdin.write(`${JSON.stringify({ id, ...toRx(cmd) })}\n`);
+    });
+  }
+
+  stop() {
+    this.proc.stdin.end();
+    this.proc.kill();
+  }
 }
 
 // ---------------------------------------------------------------- audio source
@@ -93,6 +380,8 @@ function loadConfig(path) {
 function ffmpegArgs(m) {
   const input = m.ffmpegInput
     ? m.ffmpegInput.map(String)
+    : m.receiver
+    ? ["-f", "s16le", "-ar", String(RX_RATE), "-ac", "1", "-i", "pipe:0"]
     // Small dshow buffer = low capture latency (default is ~500 ms).
     : ["-f", "dshow", "-audio_buffer_size", "50", "-i", `audio=${m.device}`];
   const filters = m.gainDb ? ["-af", `volume=${m.gainDb}dB`] : [];
@@ -114,9 +403,17 @@ function ffmpegArgs(m) {
 // the oldest are dropped down to a small jitter buffer and playback is live again.
 const JITTER_FRAMES = 3; // dshow delivers ~50 ms chunks; keep this much to ride through them
 
-function startSource(m, onExit) {
+// Receiver mappings: `rxState` is the tuning to start receiver.py with; the returned
+// object's `rx` is the running RxProcess (for /freq etc.).
+function startSource(m, onExit, rxState = null) {
   const maxQueued = Math.max(JITTER_FRAMES + 2, Math.round(m.maxLatencyMs / FRAME_MS));
-  const ff = spawn(m.ffmpeg, ffmpegArgs(m), { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  const rx = m.receiver ? new RxProcess(m.name, m.receiver, rxState ?? m.receiver.default) : null;
+  const ff = spawn(m.ffmpeg, ffmpegArgs(m), { stdio: [rx ? "pipe" : "ignore", "pipe", "pipe"], windowsHide: true });
+  if (rx) {
+    ff.stdin.on("error", () => {}); // ffmpeg gone; its 'close' handles it
+    rx.proc.stdout.pipe(ff.stdin);
+    rx.proc.on("close", () => ff.kill());
+  }
   const demux = new prism.opus.OggDemuxer();
   const queue = [];
   let wanting = false;
@@ -157,16 +454,26 @@ function startSource(m, onExit) {
     for (const line of s.split(/\r?\n/)) if (line.trim()) log(m.name, `ffmpeg: ${line.trim()}`);
   });
   ff.on("error", (e) => log(m.name, `could not start ffmpeg (${m.ffmpeg}): ${e.message}`));
+  let reported = false;
+  const exit = (why) => {
+    if (stopped || reported) return;
+    reported = true;
+    onExit(why);
+  };
   ff.on("close", (code, sig) => {
     out.push(null);
-    if (!stopped) onExit(`ffmpeg exited (${sig ?? code})`);
+    rx?.stop();
+    exit(`ffmpeg exited (${sig ?? code})`);
   });
+  if (rx) rx.proc.on("close", (code) => exit(`receiver exited (${code})`));
 
   return {
     stream: out,
+    rx,
     queued: () => queue.length + out.readableLength,
     stop() {
       stopped = true;
+      rx?.stop();
       ff.kill();
       out.destroy();
     },
@@ -185,6 +492,8 @@ class Bridge {
     this.sourceBackoff = 1000;
     this.joinBackoff = 2000;
     this.stopping = false;
+    this.rxState = m.receiver ? { ...m.receiver.default } : null; // survives receiver restarts
+    this.idleTimer = null;
     this.client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
     // Never pause for lack of listeners: keep draining the source so it stays live, and so
     // nothing piles up while the voice connection is reconnecting.
@@ -200,8 +509,12 @@ class Bridge {
       log(this.m.name, `logged in as ${c.user.tag}`);
       this.startSource();
       this.join().catch((e) => this.rejoinLater(e.message));
+      if (this.m.receiver) this.registerCommands();
     });
     this.client.on(Events.Error, (e) => log(this.m.name, `gateway error: ${e.message}`));
+    if (this.m.receiver) {
+      this.client.on(Events.InteractionCreate, (i) => this.onInteraction(i).catch((e) => log(this.m.name, `command error: ${e.message}`)));
+    }
     await this.client.login(this.m.token);
   }
 
@@ -210,7 +523,7 @@ class Bridge {
     clearTimeout(this.restartTimer);
     this.restartTimer = null;
     this.source?.stop();
-    this.source = startSource(this.m, (why) => this.scheduleSource(why));
+    this.source = startSource(this.m, (why) => this.scheduleSource(why), this.rxState);
     this.player.play(createAudioResource(this.source.stream, { inputType: StreamType.Opus, silencePaddingFrames: 0 }));
     this.sourceStartedAt = Date.now();
   }
@@ -224,6 +537,88 @@ class Bridge {
       this.startSource();
     }, this.sourceBackoff);
     this.sourceBackoff = Math.min(this.sourceBackoff * 2, 30_000);
+  }
+
+  // ---- receiver commands (slash commands in the voice channel's text chat)
+  async registerCommands() {
+    try {
+      const guild = await this.client.guilds.fetch(this.guildId);
+      await guild.commands.set(commandDefs(this.m.receiver));
+      log(this.m.name, "slash commands registered");
+    } catch (e) {
+      const hint = e.code === 50001 ? " (re-invite the bot with the applications.commands scope; see README)" : "";
+      log(this.m.name, `could not register slash commands: ${e.message}${hint}`);
+    }
+  }
+
+  async onInteraction(i) {
+    if (i.guildId !== this.guildId) return;
+    if (i.isAutocomplete()) {
+      await i.respond(suggest(this.m.receiver, i.commandName, i.options.getFocused()));
+      return;
+    }
+    if (!i.isChatInputCommand()) return;
+    if (i.channelId !== this.m.channelId) {
+      await i.reply({ content: `Use this in <#${this.m.channelId}>.`, flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const name = i.commandName;
+    const opts = Object.fromEntries(i.options.data.map((o) => [o.name, o.value]));
+    const plan = planCommand(this.m.receiver, this.rxState, name, opts);
+    if (plan.error) {
+      await i.reply({ content: `⚠️ ${plan.error}`, flags: MessageFlags.Ephemeral });
+      return;
+    }
+    // Changes are public (everyone in the channel sees who retuned it); /status is just for you.
+    await i.deferReply(plan.status ? { flags: MessageFlags.Ephemeral } : {});
+    const rx = this.source?.rx;
+    if (!rx) {
+      await i.editReply("⚠️ The receiver is restarting; try again in a few seconds.");
+      return;
+    }
+    let reply;
+    try {
+      reply = await rx.request(plan.status ? { cmd: "status" } : { cmd: "set", ...plan.set });
+    } catch (e) {
+      await i.editReply(`⚠️ ${e.message}; try again in a few seconds.`);
+      return;
+    }
+    this.keepState(reply.state);
+    if (!reply.ok) {
+      await i.editReply(`⚠️ ${reply.error}`);
+      return;
+    }
+    if (!plan.status) {
+      log(this.m.name, `/${name} by ${i.user.tag}: ${describe(reply.state)}`);
+      this.armIdleRevert();
+    }
+    await i.editReply(describe(reply.state));
+  }
+
+  keepState(s) {
+    if (s) this.rxState = { freq: s.freq, mode: s.mode, squelch: s.squelch, gain: s.gain };
+  }
+
+  // Optional: after idle_revert_min with no changes, go back to the default channel.
+  armIdleRevert() {
+    const min = this.m.receiver.idleRevertMin;
+    clearTimeout(this.idleTimer);
+    if (!min) return;
+    this.idleTimer = setTimeout(async () => {
+      const d = this.m.receiver.default;
+      const s = this.rxState;
+      if (s.freq === d.freq && s.mode === d.mode && s.squelch === d.squelch && s.gain === d.gain) return;
+      try {
+        const reply = await this.source?.rx?.request({ cmd: "set", ...d });
+        if (!reply?.ok) return;
+        this.keepState(reply.state);
+        log(this.m.name, `idle ${min} min: back to default`);
+        const ch = await this.client.channels.fetch(this.m.channelId);
+        await ch.send(`Idle for ${min} min, back to default. ${describe(reply.state)}`);
+      } catch (e) {
+        log(this.m.name, `idle revert: ${e.message}`);
+      }
+    }, min * 60_000);
   }
 
   // ---- voice
@@ -272,7 +667,8 @@ class Bridge {
     });
     conn.subscribe(this.player);
     this.joinBackoff = 2000;
-    log(this.m.name, `streaming ${this.m.device ? `"${this.m.device}"` : "custom input"} -> #${ch.name}`);
+    const what = this.m.receiver ? "receiver" : this.m.device ? `"${this.m.device}"` : "custom input";
+    log(this.m.name, `streaming ${what} -> #${ch.name}`);
   }
 
   rejoinLater(why) {
@@ -289,6 +685,7 @@ class Bridge {
     this.stopping = true;
     clearTimeout(this.restartTimer);
     clearTimeout(this.rejoinTimer);
+    clearTimeout(this.idleTimer);
     this.source?.stop();
     this.player.stop(true);
     this.connection?.destroy();
@@ -363,7 +760,7 @@ async function main() {
   }
 }
 
-export { ffmpegArgs, loadConfig, parseDshowDevices, startSource };
+export { commandDefs, describe, ffmpegArgs, loadConfig, parseDb, parseDshowDevices, parseFreq, parseMode, planCommand, startSource, suggest };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   main().catch((e) => {

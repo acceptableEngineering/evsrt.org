@@ -1,12 +1,13 @@
 // Runs on any OS with ffmpeg (uses a generated tone instead of a DirectShow device).
 // No Discord connection: covers config validation and the capture -> Opus packet path.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { ffmpegArgs, loadConfig, parseDshowDevices, startSource } from "../bot.js";
+import { commandDefs, describe, ffmpegArgs, loadConfig, parseDb, parseDshowDevices, parseFreq, parseMode, planCommand, startSource, suggest } from "../bot.js";
 
 const tone = ["-re", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"];
 const base = { name: "t", ffmpeg: process.env.FFMPEG || "ffmpeg", gainDb: 0, bitrateKbps: 64 };
@@ -84,4 +85,130 @@ test("list-devices: parses dshow audio names and stable IDs, skips video", () =>
     { name: "CABLE Output (VB-Audio Virtual Cable)", alt: "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{ABC}" },
     { name: "Microphone (Realtek(R) Audio)", alt: null },
   ]);
+});
+
+// ---------------------------------------------------------------- receiver mappings
+
+const rxYaml = (extra = "") =>
+  'guild_id: "111111111111111111"\nmappings:\n  - name: radio\n    channel_id: "222222222222222222"\n    token_env: T_RX\n    receiver:\n' +
+  '      bands_mhz: [[144, 148], [420, 450], [7, 7.3]]\n' + extra;
+
+test("config: receiver mapping gets defaults (146.45 FM, -66 dB)", () => {
+  const c = loadConfig(writeCfg(rxYaml(), "T_RX=abc\n"));
+  const r = c.mappings[0].receiver;
+  assert.deepEqual(r.default, { freq: 146.45, mode: "fm", squelch: -66, gain: 15 });
+  assert.equal(r.device, "driver=airspy");
+  assert.equal(r.sampleRate, 3000000);
+});
+
+test("config: receiver default outside its bands is rejected", () => {
+  assert.throws(() => loadConfig(writeCfg(rxYaml("      frequency_mhz: 162.55\n"), "T_RX=abc\n")), /not inside bands_mhz/);
+});
+
+test("config: device and receiver together are rejected", () => {
+  assert.throws(() => loadConfig(writeCfg(rxYaml().replace("    receiver:\n", "    device: x\n    receiver:\n"), "T_RX=abc\n")), /not both/);
+});
+
+test("config: presets are validated (name, band, ssb resolved)", () => {
+  const ok = loadConfig(writeCfg(rxYaml("      presets:\n        hangout: { frequency_mhz: 146.45, mode: fm }\n        forty: { frequency_mhz: 7.2, mode: ssb }\n"), "T_RX=abc\n"));
+  assert.deepEqual(ok.mappings[0].receiver.presets.forty, { freq: 7.2, mode: "lsb" });
+  assert.throws(() => loadConfig(writeCfg(rxYaml("      presets:\n        'bad name': { frequency_mhz: 146.45 }\n"), "T_RX=abc\n")), /letters, digits/);
+  assert.throws(() => loadConfig(writeCfg(rxYaml("      presets:\n        air: { frequency_mhz: 121.5, mode: am }\n"), "T_RX=abc\n")), /not inside/);
+});
+
+test("commands: /freq, /mode ssb, /squelch, /preset, /reset", () => {
+  const r = loadConfig(writeCfg(rxYaml("      presets:\n        uhf: { frequency_mhz: 446, mode: fm, squelch_db: -70 }\n"), "T_RX=abc\n")).mappings[0].receiver;
+  const st = { ...r.default };
+  assert.deepEqual(planCommand(r, st, "freq", { mhz: 146.52 }), { set: { freq: 146.52 } });
+  assert.deepEqual(planCommand(r, st, "freq", { mhz: 446, mode: "ssb" }), { set: { freq: 446, mode: "usb" } });
+  assert.match(planCommand(r, st, "freq", { mhz: 162.55 }).error, /outside the allowed bands/);
+  assert.deepEqual(planCommand(r, { ...st, freq: 7.2 }, "mode", { mode: "ssb" }), { set: { mode: "lsb" } });
+  assert.match(planCommand(r, st, "mode", { mode: "wfm" }).error, /isn't one I know/);
+  assert.deepEqual(planCommand(r, st, "squelch", { db: "-80 dB" }), { set: { squelch: -80 } });
+  assert.match(planCommand(r, st, "squelch", { db: "-200" }).error, /-150..0/);
+  assert.match(planCommand(r, st, "freq", { mhz: "two meters" }).error, /try something like 146.45/);
+  assert.deepEqual(planCommand(r, st, "preset", { name: "UHF" }), { set: { freq: 446, mode: "fm", squelch: -70 } });
+  assert.match(planCommand(r, st, "preset", { name: "nope" }).error, /no preset/);
+  assert.deepEqual(planCommand(r, st, "reset"), { set: r.default });
+  assert.deepEqual(planCommand(r, st, "status"), { status: true });
+});
+
+test("commands: definitions are bare top-level commands; /preset only with presets", () => {
+  const r = loadConfig(writeCfg(rxYaml(), "T_RX=abc\n")).mappings[0].receiver;
+  assert.deepEqual(commandDefs(r).map((d) => d.name), ["freq", "mode", "squelch", "gain", "status", "reset"]);
+  assert.deepEqual(suggest(r, "mode", "s").map((c) => c.value), ["ssb"]);
+  assert.equal(suggest(r, "mode", "").length, 5);
+  for (const d of commandDefs(r)) assert.match(d.name, /^[a-z]{1,32}$/);
+  assert.equal(describe({ freq: 146.45, mode: "fm", squelch: -66, gain: 15 }), "📻 146.450 MHz FM · squelch -66 dB · gain 15 dB");
+});
+
+// End to end through receiver.py's synthesized source (needs Python with numpy + scipy).
+const PY = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
+const hasPy = spawnSync(PY, ["-c", "import numpy, scipy"]).status === 0;
+
+test("receiver: synth FM -> Opus packets in real time, retune and status over the control pipe", { skip: !hasPy && `${PY} with numpy+scipy not found (set PYTHON)` }, async () => {
+  const c = loadConfig(writeCfg(rxYaml(`      python: ${JSON.stringify(PY)}\n      synth: fm@146.45@-50\n`), "T_RX=abc\n"));
+  const m = { ...c.mappings[0], ffmpeg: base.ffmpeg };
+  const src = startSource(m, () => {}, m.receiver.default);
+  let n = 0;
+  src.stream.on("data", () => n++);
+  await new Promise((r) => setTimeout(r, 4000));
+  const st = await src.rx.request({ cmd: "status" });
+  assert.equal(st.ok, true);
+  assert.equal(st.state.freq, 146.45);
+  assert.equal(st.state.open, true, `level ${st.state.level}`);
+  const set = await src.rx.request({ cmd: "set", freq: 146.52, mode: "am", squelch: -80 });
+  assert.equal(set.ok, true);
+  assert.deepEqual([set.state.freq, set.state.mode, set.state.squelch], [146.52, "am", -80]);
+  const bad = await src.rx.request({ cmd: "set", gain: 99 });
+  assert.equal(bad.ok, false);
+  src.stop();
+  assert.ok(n > 100, `got ${n} packets`);
+});
+
+test("parsing: frequencies as people type them", () => {
+  for (const s of ["146.45", "146.450", " 146.45 ", "146.45MHz", "146.45 mhz", "146,45", "146,450", "146450", "146450 kHz", "146450k", "146450000", "146,450,000", "146450000 Hz", 146.45]) {
+    assert.equal(parseFreq(s), 146.45, String(s));
+  }
+  assert.equal(parseFreq("1.2 GHz"), 1200);
+  assert.equal(parseFreq(".5"), 0.5);
+  for (const s of ["", "abc", "146.45.1", "-146", "146 45", "0"]) assert.throws(() => parseFreq(s), /frequency/, s);
+});
+
+test("parsing: modes as people type them", () => {
+  for (const s of ["fm", "FM", "F.M.", "f m", "nfm", "NFM", "Narrow FM", "fm "]) assert.equal(parseMode(s, 146.45), "fm", s);
+  for (const s of ["am", "A.M.", "AM"]) assert.equal(parseMode(s, 121.5), "am", s);
+  assert.equal(parseMode("SSB", 7.2), "lsb");
+  assert.equal(parseMode("s.s.b.", 144.2), "usb");
+  assert.equal(parseMode("Upper sideband", 7.2), "usb");
+  assert.equal(parseMode("LSB", 144.2), "lsb");
+  for (const s of ["wfm", "cw", "", "dmr"]) assert.throws(() => parseMode(s, 146.45), /isn't one I know/, s);
+});
+
+test("parsing: dB values", () => {
+  for (const s of ["-66", "-66 dB", "-66dB", "\u221266", "66", "+66", -66]) assert.equal(parseDb(s, "squelch"), -66, String(s));
+  assert.equal(parseDb("off", "squelch"), -150);
+  assert.equal(parseDb("Open", "squelch"), -150);
+  assert.equal(parseDb("0", "squelch") === 0, true);
+  assert.throws(() => parseDb("-151", "squelch"), /-150..0/);
+  assert.throws(() => parseDb("loud", "squelch"), /try -66/);
+  assert.equal(parseDb("15 dB", "gain"), 15);
+  assert.equal(parseDb("7.5", "gain"), 7.5);
+  assert.throws(() => parseDb("-3", "gain"), /0 dB or more/);
+  assert.throws(() => parseDb("off", "gain"), /try 15/);
+});
+
+test("config: frequency and mode in the YAML are parsed leniently too", () => {
+  const r = loadConfig(writeCfg(rxYaml('      frequency_mhz: "146.450"\n      mode: F.M.\n      squelch_db: "-66 dB"\n'), "T_RX=abc\n")).mappings[0].receiver;
+  assert.deepEqual(r.default, { freq: 146.45, mode: "fm", squelch: -66, gain: 15 });
+});
+
+test("config.example.yaml loads (placeholders, tokens from env)", () => {
+  process.env.BOT_CHANNEL_1 = "t1";
+  process.env.BOT_CHANNEL_2 = "t2";
+  process.env.BOT_RADIO = "t3";
+  const c = loadConfig(new URL("../config.example.yaml", import.meta.url).pathname);
+  const r = c.mappings.find((m) => m.receiver).receiver;
+  assert.deepEqual(r.default, { freq: 146.45, mode: "fm", squelch: -66, gain: 15 });
+  assert.deepEqual(r.presets["weak-signal"], { freq: 144.2, mode: "usb", squelch: -150 });
 });

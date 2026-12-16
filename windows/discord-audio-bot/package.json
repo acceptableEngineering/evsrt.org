@@ -2,7 +2,7 @@
   "name": "discord-audio-bot",
   "version": "1.0.0",
   "private": true,
-  "description": "Stream Windows audio devices into Discord voice channels (one bot per channel, DAVE E2EE).",
+  "description": "Stream Windows audio devices, or a Discord-controlled SDR receiver, into Discord voice channels (one bot per channel, DAVE E2EE).",
   "type": "module",
   "main": "bot.js",
   "engines": {
@@ -11,7 +11,8 @@
   "scripts": {
     "start": "node bot.js",
     "list-devices": "node bot.js --list-devices",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "test:receiver": "python -m unittest discover -s test -p \"test_*.py\" -v"
   },
   "dependencies": {
     "@discordjs/voice": "0.19.2",

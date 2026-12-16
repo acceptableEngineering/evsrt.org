@@ -7,6 +7,7 @@ guild_id: "123456789012345678"
 # Optional; any of these can also be set per mapping.
 defaults:
   ffmpeg: ffmpeg          # or a full path, e.g. C:\ffmpeg\bin\ffmpeg.exe
+  # python: C:\Users\YOU\radioconda\python.exe   # for receiver mappings (radioconda's Python)
   bitrate_kbps: 64        # Opus bitrate (voice-channel max depends on server boost; 64 is safe)
   max_latency_ms: 400     # drop audio to stay live if more than this is queued
   gain_db: 0              # adjust level before encoding, e.g. -3 or 6
@@ -24,3 +25,29 @@ mappings:
     channel_id: "345678901234567890"
     token_env: BOT_CHANNEL_2
     gain_db: -3
+
+  # A receiver mapping: the bot runs the SDR itself (receiver.py) instead of capturing a
+  # sound device, and anyone typing in this voice channel's text chat can retune it with
+  # /freq, /mode, /squelch, /gain, /preset, /status and /reset. The SDR must not be open in
+  # any other program (close SDRTrunk/SDR#). Needs radioconda; see README "Receiver mappings".
+  - name: radio
+    channel_id: "456789012345678901"
+    token_env: BOT_RADIO
+    receiver:
+      python: C:\Users\YOU\radioconda\python.exe   # full path; the service doesn't see conda's PATH
+      device: "driver=airspy"         # SoapySDR device; list them with: python receiver.py --probe
+      sample_rate: 3000000            # Airspy Mini: 3000000 or 6000000
+      frequency_mhz: 146.45           # default channel (also what /reset goes back to)
+      mode: fm                        # fm, am, ssb, usb, lsb
+      squelch_db: -66                 # -150 (or "off") = always open; /status shows the live signal level
+      gain_db: 15                     # SDR gain; Airspy range 0..45
+      bands_mhz:                      # /freq refuses anything outside these
+        - [144, 148]
+        - [222, 225]
+        - [420, 450]
+      presets:                        # optional; /preset <name>
+        hangout: { frequency_mhz: 146.45, mode: fm }
+        calling: { frequency_mhz: 146.52, mode: fm }
+        weak-signal: { frequency_mhz: 144.2, mode: usb, squelch_db: off }
+      idle_revert_min: 0              # back to the default after this many idle minutes; 0 = never
+      # deemphasis_us: 530            # FM de-emphasis; 0 = off

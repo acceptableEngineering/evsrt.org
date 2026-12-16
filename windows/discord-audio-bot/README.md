@@ -1,8 +1,12 @@
 # discord-audio-bot
 
-Streams Windows audio devices (e.g. VB-Cable outputs fed by SDRTrunk) into Discord voice
-channels, continuously, one way. One Discord server, any number of
-**device → voice channel** mappings, all from one YAML config. No UI.
+Streams audio into Discord voice channels, continuously, one way. One Discord server, any
+number of mappings, all from one YAML config. No UI. Each mapping's source is either:
+
+- a **Windows audio device** (e.g. a VB-Cable output fed by an SDR program), or
+- a **receiver** the bot runs itself: an SDR (Airspy Mini) demodulated by `receiver.py`
+  (FM / AM / SSB), which anyone in the voice channel's text chat can retune with slash
+  commands like `/freq 146.52` and `/mode ssb`. See [Receiver mappings](#receiver-mappings).
 
 - **DAVE (Discord's voice E2EE) is supported** through `@discordjs/voice` 0.19.2, which ships
   `@snazzah/davey` and enables DAVE by default. Nothing to configure.
@@ -85,7 +89,8 @@ device → channel mapping; each mapping gets its own bot.
 
 4. **Invite it to your server**
    - Left menu → **OAuth2** → **OAuth2 URL Generator**.
-   - Scopes: tick **bot**.
+   - Scopes: tick **bot**, and also **applications.commands** if this bot will run a
+     [receiver mapping](#receiver-mappings) (that's what lets it add `/freq` etc.).
    - Bot Permissions: tick **View Channels**, **Connect**, **Speak**. Nothing else is needed.
    - Integration type: **Guild Install**.
    - Copy the generated URL at the bottom, open it in a browser, pick your server →
@@ -129,6 +134,66 @@ one ready to paste into `config.yaml`:
   Show Disabled Devices → Enable.
 - Same thing without the bot: `ffmpeg -hide_banner -list_devices true -f dshow -i dummy`
 
+## Receiver mappings
+
+A receiver mapping runs an SDR directly, with no SDR program, virtual cable or GUI involved:
+
+```
+Airspy Mini -> receiver.py (SoapySDR -> tune -> filter -> squelch -> FM/AM/SSB demod -> 24 kHz PCM)
+            -> ffmpeg (Opus) -> the voice channel
+```
+
+People in the voice channel's text chat control it. Every voice channel has a built-in text
+chat (the speech-bubble icon), and the bot takes commands **only there**; anywhere else it
+answers "use this in #channel". There's no locking: the last command wins. Changes are posted
+publicly, so everyone sees who retuned it. `/status` replies only to whoever asked.
+
+| command                 | does                                                                        |
+|-------------------------|-----------------------------------------------------------------------------|
+| `/freq <MHz> [mode]`    | tune; must be inside `bands_mhz`                                            |
+| `/mode <mode>`          | `fm`, `am`, `ssb`, `usb`, `lsb` (`ssb` = LSB below 10 MHz, USB above)       |
+| `/squelch <dB>`         | threshold, e.g. `-66`; `off` = always open                                  |
+| `/gain <dB>`            | SDR gain (Airspy 0..45)                                                     |
+| `/preset <name>`        | jump to a preset from the config (only exists when presets are configured) |
+| `/status`               | frequency, mode, squelch, gain, live signal level, squelch open/closed      |
+| `/reset`                | back to the config's default                                                |
+
+Input is forgiving: `146.45`, `146.450`, `146.45 MHz`, `146450` (kHz) and `146450000` (Hz) are
+all the same frequency; `fm`, `FM`, `F.M.`, `nfm` are all FM; `-66`, `-66 dB`, `66` are all
+-66 dB squelch; preset names ignore case. Anything it can't read gets a reply only the sender
+sees, with an example.
+
+**Squelch level.** `/status` shows the live signal level in dB (channel power, dBFS). With the
+channel quiet, note the level, then set squelch a few dB above it. The default -66 is a
+starting point and may need a few dB either way.
+
+**Restarts.** If the receiver or ffmpeg dies, it restarts on the current tuning. A restart of the
+whole service goes back to the config's default.
+
+### Receiver setup (Windows)
+
+1. **Free the SDR.** Close SDRTrunk / SDR# / anything else using it, and turn off their
+   autostart. Only one program can hold an SDR.
+2. **Install radioconda** (Python + numpy + scipy + SoapySDR with the Airspy driver, all
+   prebuilt): download the Windows installer from
+   <https://github.com/ryanvolz/radioconda/releases> and install it **for your user** (default
+   `C:\Users\<you>\radioconda`).
+3. **Check it sees the SDR.** In the folder of this README:
+   ```powershell
+   C:\Users\<you>\radioconda\python.exe receiver.py --probe
+   ```
+   You should get `device: driver=airspy,...` with sample rates `3e+06, 6e+06` and a gain range.
+   "No SDRs found" = something else still has it open, or the Airspy's USB driver is missing
+   (if SDRTrunk could use it, the driver is fine).
+4. **Configure** the mapping in `config.yaml` (see the `radio` example in
+   `config.example.yaml`): set `python:` to the full path of radioconda's `python.exe`, and the
+   bot's `channel_id` / `token_env` like any mapping.
+5. **Allow slash commands**: re-run the bot's invite URL with the **applications.commands**
+   scope added (Discord setup step 4). It replaces the old authorization; nothing else changes.
+   The bot registers its commands for your server when it starts; the log says
+   `slash commands registered`.
+6. `npm start` to try it, then `Restart-Service DiscordAudioBot`.
+
 ## Config
 
 See `config.example.yaml`. Per mapping:
@@ -137,14 +202,34 @@ See `config.example.yaml`. Per mapping:
 |------------------|---------------------------------------------------------------------------|
 | `name`           | label for logs                                                            |
 | `device`         | DirectShow device name or `@device_cm_…` ID (`npm run list-devices`)     |
+| `receiver`       | instead of `device`: run an SDR; keys below                               |
 | `channel_id`     | voice channel ID (regular voice channel; Stage channels aren't supported) |
 | `token_env`      | name of the variable in `.env` holding this mapping's bot token          |
 | `gain_db`        | optional level trim before encoding                                       |
 | `bitrate_kbps`   | optional, default 64                                                      |
 | `max_latency_ms` | optional, default 400; backlog beyond this is skipped to stay live        |
 
-`defaults:` sets any of the optional keys (and `ffmpeg:`, the ffmpeg path) for all mappings.
-After editing the config: `Restart-Service DiscordAudioBot`.
+`defaults:` sets any of the optional keys (and `ffmpeg:`, the ffmpeg path, and `python:`) for all
+mappings. After editing the config: `Restart-Service DiscordAudioBot`.
+
+`receiver:` keys (all optional except `python` on Windows):
+
+| key               | default           | meaning                                                          |
+|-------------------|-------------------|------------------------------------------------------------------|
+| `python`          | `python`          | full path to radioconda's `python.exe`                           |
+| `device`          | `driver=airspy`   | SoapySDR device args (`receiver.py --probe`); add `,serial=…` to pick one of several |
+| `sample_rate`     | `3000000`         | SDR rate; Airspy Mini: 3000000 or 6000000                        |
+| `frequency_mhz`   | `146.45`          | default channel; `/reset` returns here                           |
+| `mode`            | `fm`              | `fm`, `am`, `ssb`, `usb`, `lsb`                                  |
+| `squelch_db`      | `-66`             | -150..0, or `off`                                                |
+| `gain_db`         | `15`              | SDR gain                                                         |
+| `bands_mhz`       | 2 m, 1.25 m, 70 cm | `[low, high]` pairs; `/freq` refuses anything outside them      |
+| `presets`         | none              | `name: { frequency_mhz, mode, squelch_db }`, up to 25            |
+| `idle_revert_min` | `0`               | go back to the default after this many minutes without a change; 0 = never. Posts a notice (needs **Send Messages** in the channel) |
+| `deemphasis_us`   | `530`             | FM de-emphasis time constant; 0 = off                            |
+
+Server and channel IDs, tokens and presets live only in your `config.yaml` / `.env` on the
+machine; neither file is in git.
 
 ## Troubleshooting
 
@@ -159,8 +244,24 @@ After editing the config: `Restart-Service DiscordAudioBot`.
   desktop user: `nssm set DiscordAudioBot ObjectName .\<user> <password>`, then restart it.
 - **`env var X is empty`**: the `.env` name doesn't match the mapping's `token_env`.
 - **Choppy audio**: raise `max_latency_ms` (e.g. 800); check the logs for "skipped … to stay live".
+- **`could not register slash commands: Missing Access`**: the bot was invited without the
+  **applications.commands** scope; re-invite it (Discord setup step 4). Audio still works meanwhile.
+- **Slash commands don't show up**: they appear only in the receiver's voice-channel text chat
+  after the log says `slash commands registered`; restart Discord (Ctrl+R) if the menu is stale.
+- **`receiver failed: ... No module named 'SoapySDR'` / `DLL load failed`**: `python:` isn't
+  radioconda's `python.exe`, or isn't a full path.
+- **`receiver failed: RuntimeError: Unable to open ... device`, or `--probe` finds nothing**:
+  another program has the SDR open (SDRTrunk still running?).
+- **`SDR overflow`** in the log: the PC fell behind; use `sample_rate: 3000000`.
+- **Silence on a busy channel**: squelch too high; compare `/status`'s signal level to the
+  squelch, or `/squelch off` to hear the raw channel.
 
 ## Tests
 
-`npm test` (any OS with ffmpeg; no Discord connection): config validation and the capture →
-Opus packet path using a generated tone.
+`npm test` (any OS with ffmpeg; no Discord connection): config validation, command parsing, and
+the capture → Opus packet path using a generated tone. With Python + numpy + scipy available
+(set `PYTHON` to its path, e.g. radioconda's) it also runs the receiver end to end on a
+synthesized FM signal; otherwise that test is skipped.
+
+`npm run test:receiver` (Python only, no SDR): the receiver's DSP (FM/AM/USB/LSB demod,
+adjacent-channel rejection, squelch, retuning, control protocol) on synthesized IQ.
