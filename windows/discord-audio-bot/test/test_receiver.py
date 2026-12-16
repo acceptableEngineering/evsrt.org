@@ -149,5 +149,43 @@ class Control(unittest.TestCase):
         self.assertEqual(replies[3]["state"]["gain"], 20)  # bad gain left the old value
 
 
+class Calibration(unittest.TestCase):
+    def test_ppm_correction_puts_usb_tone_back_on_pitch(self):
+        """An SDR whose LO runs 3.4 ppm low (Mark's 146.45 USB case: ~500 Hz off)."""
+        err = -3.4e-6
+        freq = 146.45e6
+
+        class Src:
+            gain_range = (0, 45)
+            center = 0.0
+
+            def set_center(self, hz):
+                self.center = hz
+
+            def set_gain(self, db):
+                pass
+
+        def tone_hz(ppm):
+            src = Src()
+            rx = R.Receiver(src, FS, freq, "usb", -150, 15, 530, ppm=ppm)
+            true_lo = src.center * (1 + err)
+            rng = np.random.default_rng(3)
+            out = [rx.chan.process(R.synth("usb", freq - true_lo, -40, FS, i * N, N, rng)) for i in range(60)]
+            return dominant_hz(np.concatenate(out))
+
+        self.assertGreater(abs(tone_hz(0) - 1000), 400)          # uncorrected: ~500 Hz off pitch
+        self.assertAlmostEqual(tone_hz(3.4), 1000, delta=15)     # corrected
+
+    def test_ppm_command(self):
+        src = R.SynthSource("usb@146.45", FS, 15)
+        rx = R.Receiver(src, FS, 146.45e6, "usb", -66, 15, 530)
+        before = rx.chan.offset
+        rx.apply({"ppm": 3.4})
+        self.assertAlmostEqual(rx.chan.offset - before, src.center * 3.4e-6, places=3)
+        self.assertEqual(rx.state()["ppm"], 3.4)
+        with self.assertRaises(ValueError):
+            rx.apply({"ppm": 500})
+
+
 if __name__ == "__main__":
     unittest.main()

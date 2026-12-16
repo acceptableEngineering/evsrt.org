@@ -185,7 +185,7 @@ test("/scanner: help text and autocomplete", () => {
   const v = (typed) => suggest(r, typed).map((c) => c.value);
   assert.deepEqual(v("s"), ["squelch ", "status"]);
   assert.deepEqual(v("h"), ["help", "hangout"]);
-  assert.equal(v("").length, 9); // 8 command words + 1 preset
+  assert.equal(v("").length, 10); // 9 command words + 1 preset
   assert.deepEqual(v("mode "), ["mode fm", "mode am", "mode ssb", "mode usb", "mode lsb"]);
   assert.deepEqual(v("mode u"), ["mode usb"]);
   assert.deepEqual(v("preset ha"), ["preset hangout"]);
@@ -324,4 +324,17 @@ test("receiver replies are found even with SoapySDR status characters glued on (
   assert.equal(r.ok, true);
   assert.equal(r.state.freq, 446);
   assert.equal(fake.pending.size, 0);
+});
+
+test("ppm calibration: config, /scanner ppm, status shows it, reset keeps it", () => {
+  const r = loadConfig(writeCfg(rxYaml("      ppm: 3.4\n"), "T_RX=abc\n")).mappings[0].receiver;
+  assert.equal(r.ppm, 3.4);
+  const st = { ...r.default, ppm: 3.4 };
+  assert.deepEqual(scannerPlan(r, st, "ppm 2.5"), { set: { ppm: 2.5 } });
+  assert.deepEqual(scannerPlan(r, st, "ppm -1.2 ppm"), { set: { ppm: -1.2 } });
+  assert.deepEqual(scannerPlan(r, st, "cal 0"), { set: { ppm: 0 } });
+  assert.match(scannerPlan(r, st, "ppm lots").error, /-200..200/);
+  assert.equal("ppm" in scannerPlan(r, st, "reset").set, false);
+  assert.match(describe({ freq: 146.45, mode: "usb", squelch: -66, gain: 15, ppm: 3.4 }), /\+3.4 ppm/);
+  assert.throws(() => loadConfig(writeCfg(rxYaml("      ppm: 900\n"), "T_RX=abc\n")), /ppm/);
 });

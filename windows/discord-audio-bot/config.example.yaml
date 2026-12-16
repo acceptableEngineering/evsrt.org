@@ -41,6 +41,7 @@ mappings:
       mode: fm                        # fm, am, ssb, usb, lsb
       squelch_db: -66                 # -150 (or "off") = always open; /scanner status shows the signal level
       gain_db: 15                     # SDR gain; Airspy range 0..45
+      ppm: 0                          # SDR frequency calibration; README "Frequency calibration"
       bands_mhz:                      # /scanner freq refuses anything outside these
         - [144, 148]
         - [222, 225]

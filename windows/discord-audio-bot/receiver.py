@@ -358,9 +358,10 @@ def synth(mode, offset_hz, level_dbfs, fs, t0, n, rng, tone=1_000.0, noise_dbfs=
 # --------------------------------------------------------------------------- receiver
 
 class Receiver:
-    def __init__(self, source, fs, freq, mode, squelch, gain, deemph_us):
+    def __init__(self, source, fs, freq, mode, squelch, gain, deemph_us, ppm=0.0):
         self.src = source
         self.fs = fs
+        self.ppm = float(ppm)  # SDR frequency correction: + = the SDR listens low, tune it up
         self.chan = Channel(fs, mode, squelch, deemph_us)
         self.freq = None
         self.center = None
@@ -374,7 +375,10 @@ class Receiver:
         if self.center is None or abs(freq - self.center) > reach:
             self.center = freq - TUNE_OFFSET
             self.src.set_center(self.center)
-        self.chan.set_offset(freq - self.center)
+        # The SDR's crystal error shifts where the hardware centre really is: a +ppm correction
+        # means it actually sits ppm low, so the wanted signal is that much higher in the IQ.
+        true_center = self.center * (1 - self.ppm * 1e-6)
+        self.chan.set_offset(freq - true_center)
         self.freq = freq
 
     def apply(self, msg):
@@ -386,6 +390,13 @@ class Receiver:
             self.chan.set_mode(str(msg["mode"]))
         if msg.get("squelch") is not None:
             self.chan.squelch_db = float(msg["squelch"])
+        if msg.get("ppm") is not None:
+            ppm = float(msg["ppm"])
+            if not -200 <= ppm <= 200:
+                raise ValueError("ppm must be -200..200")
+            self.ppm = ppm
+            if msg.get("freq") is None:
+                self.tune(self.freq)
         if msg.get("freq") is not None:
             self.tune(msg["freq"])
 
@@ -396,6 +407,7 @@ class Receiver:
             "squelch": self.chan.squelch_db,
             "gain": self.gain,
             "gain_range": list(self.src.gain_range),
+            "ppm": self.ppm,
             "level": round(self.chan.level_db(), 1),
             "open": self.chan.open,
         }
@@ -465,6 +477,7 @@ def main(argv=None):
     p.add_argument("--squelch", type=float, default=-66.0, help="dB; -150 = always open")
     p.add_argument("--gain", type=float, default=15.0, help="dB, SDR overall gain")
     p.add_argument("--deemph-us", type=float, default=530.0, help="FM de-emphasis time constant; 0 = off")
+    p.add_argument("--ppm", type=float, default=0.0, help="frequency correction; + if the SDR listens low")
     p.add_argument("--synth", help=argparse.SUPPRESS)  # tests: MODE@MHZ[@DBFS]
     a = p.parse_args(argv)
     if a.probe:
@@ -474,7 +487,7 @@ def main(argv=None):
     try:
         decimation_plan(a.rate)
         src = SynthSource(a.synth, a.rate, a.gain) if a.synth else SoapySource(a.device, a.rate, a.gain)
-        rx = Receiver(src, a.rate, a.freq * 1e6, a.mode, a.squelch, a.gain, a.deemph_us)
+        rx = Receiver(src, a.rate, a.freq * 1e6, a.mode, a.squelch, a.gain, a.deemph_us, a.ppm)
     except Exception as e:
         emit({"fatal": f"{type(e).__name__}: {e}"})
         if src:

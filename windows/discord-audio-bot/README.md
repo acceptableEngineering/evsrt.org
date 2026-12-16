@@ -159,6 +159,7 @@ sub-commands, so the text after `/scanner` is parsed by the bot; it autocomplete
 | `/scanner mode <mode>`            | `fm`, `am`, `ssb`, `usb`, `lsb` (`ssb` = LSB below 10 MHz, USB above) |
 | `/scanner squelch -66`            | threshold in dB; `off` = always open                                 |
 | `/scanner gain 15`                | SDR gain in dB (Airspy 0..45)                                        |
+| `/scanner ppm 3.4`                | SDR frequency calibration (see below); not changed by reset          |
 | `/scanner preset <name>`          | jump to a config preset. Shortcut: `/scanner <name>`                 |
 | `/scanner status`                 | frequency, mode, squelch, gain, live signal level, open/squelched    |
 | `/scanner reset`                  | back to the config's default                                         |
@@ -174,6 +175,14 @@ sees, with an example.
 **Squelch level.** `/scanner status` shows the live signal level in dB (channel power, dBFS). With the
 channel quiet, note the level, then set squelch a few dB above it. The default -66 is a
 starting point and may need a few dB either way.
+
+**Frequency calibration (ppm).** SDR crystals are off by a few parts per million, which doesn't
+matter for FM but makes SSB sound high- or low-pitched. Find a transmitter you trust to be on
+frequency (a TCXO rig) and transmit USB on a known frequency. If you have to move that radio
+**down** by X Hz for it to sound right, the SDR listens low: set `ppm` to **+X ÷ MHz**
+(e.g. 500 Hz low at 146.45 MHz → `/scanner ppm 3.4`). Move it **up** → negative. Adjust live
+with `/scanner ppm`, then put the value in `ppm:` in config.yaml so restarts keep it. Make sure
+it's the SDR that's off and not the test radio: check against a second radio or a known-good station.
 
 **Restarts.** If the receiver or ffmpeg dies, it restarts on the current tuning. A restart of the
 whole service goes back to the config's default.
@@ -247,6 +256,7 @@ mappings. After editing the config: `Restart-Service DiscordAudioBot`.
 | `idle_revert_min` | `0`               | go back to the default after this many minutes without a change; 0 = never. Posts a notice (needs **Send Messages** in the channel) |
 | `reset_schedule`  | none              | `timezone` + `at:` list of cron times; silently back to the default at each (see below) |
 | `deemphasis_us`   | `530`             | FM de-emphasis time constant; 0 = off                            |
+| `ppm`             | `0`               | SDR frequency correction, + if the SDR listens low (see "Frequency calibration") |
 
 `reset_schedule` example: every midnight, and 8 pm on the 1st and 3rd Sunday, Pacific time:
 

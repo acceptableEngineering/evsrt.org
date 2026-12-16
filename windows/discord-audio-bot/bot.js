@@ -160,6 +160,14 @@ function parseDb(input, what) {
   return v;
 }
 
+// SDR frequency correction in parts per million; + = the SDR listens low (tunes it up).
+function parsePpm(input, where = "ppm") {
+  const s = String(input ?? "").trim().toLowerCase().replace(/[\u2212\u2013]/g, "-").replace(/\s*ppm$/, "");
+  const v = Number(s);
+  if (s === "" || !Number.isFinite(v) || v < -200 || v > 200) throw new Error(`${where}: must be a number of ppm, -200..200 (e.g. 3.4)`);
+  return v;
+}
+
 const presetKey = (s) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
 const findPreset = (presets, name) => Object.keys(presets).find((k) => presetKey(k) === presetKey(name));
 
@@ -211,6 +219,7 @@ function parseReceiver(r, where, defaults) {
     device: String(r.device ?? "driver=airspy"),
     sampleRate: Number(r.sample_rate ?? 3000000),
     deemphUs: Number(r.deemphasis_us ?? 530),
+    ppm: parsePpm(r.ppm ?? 0, `${where}.ppm`),
     python: String(r.python ?? defaults.python ?? (process.platform === "win32" ? "python" : "python3")),
     bands: bandsN,
     presets,
@@ -327,6 +336,8 @@ function planCommand(rcv, state, name, opts = {}) {
         return { set: { mode: parseMode(opts.mode, state.freq) } };
       case "squelch":
         return { set: { squelch: parseDb(opts.db, "squelch") } };
+      case "ppm":
+        return { set: { ppm: parsePpm(opts.ppm, "ppm") } };
       case "gain":
         return { set: { gain: parseDb(opts.db, "gain") } };
       case "preset": {
@@ -355,7 +366,8 @@ const plain = (s) => describe(s).replace(/^\S+ /, "");
 
 function describe(s) {
   const level = s.level === undefined ? "" : ` · signal ${s.level.toFixed(1)} dB (${s.open ? "open" : "squelched"})`;
-  return `📻 ${s.freq.toFixed(4).replace(/0$/, "")} MHz ${s.mode.toUpperCase()} · squelch ${s.squelch} dB · gain ${s.gain} dB${level}`;
+  const ppm = s.ppm ? ` · ${s.ppm > 0 ? "+" : ""}${s.ppm} ppm` : "";
+  return `📻 ${s.freq.toFixed(4).replace(/0$/, "")} MHz ${s.mode.toUpperCase()} · squelch ${s.squelch} dB · gain ${s.gain} dB${ppm}${level}`;
 }
 
 // ---- the one slash command: /scanner [text]
@@ -368,6 +380,7 @@ const VERBS = {
   mode: "mode", m: "mode",
   squelch: "squelch", sq: "squelch", sql: "squelch",
   gain: "gain", g: "gain",
+  ppm: "ppm", cal: "ppm", calibrate: "ppm",
   preset: "preset", p: "preset",
   status: "status", st: "status", s: "status", info: "status",
   reset: "reset", default: "reset", home: "reset",
@@ -405,6 +418,7 @@ function parseScanner(rcv, text) {
   }
   if (verb === "mode") return { name: "mode", opts: { mode: arg } };
   if (verb === "preset") return { name: "preset", opts: { name: arg } };
+  if (verb === "ppm") return { name: "ppm", opts: { ppm: arg } };
   return { name: verb, opts: { db: arg } };
 }
 
@@ -421,6 +435,7 @@ function helpText(rcv, state) {
     "`/scanner freq 146.52` · `/scanner freq 146.52 fm` · or just `/scanner 146.52`",
     "`/scanner mode fm|am|ssb|usb|lsb` (ssb = LSB below 10 MHz, USB above)",
     "`/scanner squelch -66` (`off` = always open) · `/scanner gain 15`",
+    "`/scanner ppm 3.4` SDR frequency calibration (+ if you have to tune your radio low for it to sound right)",
     "`/scanner status` (signal level, only you see it) · `/scanner reset` (back to default)",
   ];
   const presets = Object.keys(rcv.presets);
@@ -446,7 +461,7 @@ function suggest(rcv, typed) {
   const presets = Object.keys(rcv.presets);
   if (words.length <= 1) {
     const k = presetKey(words[0]);
-    const verbs = ["freq ", "mode ", "squelch ", "gain ", ...(presets.length ? ["preset "] : []), "status", "reset", "help"];
+    const verbs = ["freq ", "mode ", "squelch ", "gain ", ...(presets.length ? ["preset "] : []), "status", "reset", "help", "ppm "];
     return [...verbs, ...presets].filter((v) => presetKey(v).startsWith(k)).slice(0, 25).map(opt);
   }
   const verb = VERBS[words[0].toLowerCase()];
@@ -480,6 +495,7 @@ class RxProcess {
       "--freq", String(state.freq), "--mode", state.mode,
       "--squelch", String(state.squelch), "--gain", String(state.gain),
       "--deemph-us", String(rcv.deemphUs),
+      "--ppm", String(state.ppm ?? rcv.ppm),
       ...(rcv.synth ? ["--synth", rcv.synth] : []),
     ];
     this.proc = spawn(rcv.python, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: condaEnv(rcv.python) });
@@ -676,7 +692,7 @@ class Bridge {
     this.sourceBackoff = 1000;
     this.joinBackoff = 2000;
     this.stopping = false;
-    this.rxState = m.receiver ? { ...m.receiver.default } : null; // survives receiver restarts
+    this.rxState = m.receiver ? { ...m.receiver.default, ppm: m.receiver.ppm } : null; // survives receiver restarts
     this.idleTimer = null;
     this.scheduleTimer = null;
     this.client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
@@ -790,7 +806,7 @@ class Bridge {
   }
 
   keepState(s) {
-    if (s) this.rxState = { freq: s.freq, mode: s.mode, squelch: s.squelch, gain: s.gain };
+    if (s) this.rxState = { freq: s.freq, mode: s.mode, squelch: s.squelch, gain: s.gain, ppm: s.ppm };
   }
 
   // Optional: after idle_revert_min with no changes, go back to the default channel.
@@ -815,7 +831,7 @@ class Bridge {
 
   async scheduledReset() {
     const d = this.m.receiver.default;
-    this.rxState = { ...d }; // also what a restart would come back on
+    this.rxState = { ...this.rxState, ...d }; // also what a restart would come back on (keeps ppm)
     try {
       const reply = await this.source?.rx?.request({ cmd: "set", ...d });
       if (reply?.state) this.keepState(reply.state);
@@ -988,7 +1004,7 @@ async function main() {
 
 export {
   commandDefs, describe, ffmpegArgs, helpText, loadConfig, parseDb, parseDshowDevices, parseFreq, parseMode,
-  parseCron, parseScanner, parseSchedule, planCommand, RxProcess, scannerPlan, startSource, suggest, zonedParts,
+  parseCron, parsePpm, parseScanner, parseSchedule, planCommand, RxProcess, scannerPlan, startSource, suggest, zonedParts,
 };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
