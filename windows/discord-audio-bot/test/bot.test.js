@@ -305,3 +305,13 @@ test("schedule: cron fields, names, steps, and config errors", () => {
   assert.equal(c.mappings[0].receiver.resetSchedule.at.length, 2);
   assert.equal(loadConfig(writeCfg(rxYaml(), "T_RX=abc\n")).mappings[0].receiver.resetSchedule, null);
 });
+
+test("watchdog: a receiver that hangs (no exit) is killed so the source restarts", { skip: !hasPy && "no python" }, async () => {
+  const c = loadConfig(writeCfg(rxYaml(`      python: ${JSON.stringify(PY)}\n      synth: fm@146.45@-50@2\n`), "T_RX=abc\n"));
+  const m = { ...c.mappings[0], ffmpeg: base.ffmpeg, stallMs: 1500 };
+  const t0 = Date.now();
+  const why = await new Promise((r) => startSource(m, r, m.receiver.default));
+  assert.match(why, /exited/);
+  const took = Date.now() - t0;
+  assert.ok(took > 2500 && took < 9000, `restart after ${took} ms`);
+});

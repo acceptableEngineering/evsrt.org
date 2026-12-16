@@ -289,6 +289,7 @@ class SynthSource:
         parts = spec.split("@")
         self.mode, self.freq = parts[0], float(parts[1]) * 1e6
         self.level = float(parts[2]) if len(parts) > 2 else -40.0
+        self.stall_after = float(parts[3]) if len(parts) > 3 else None  # tests: hang after N s
         self.fs = fs
         self.n = int(round(fs * BLOCK_S))
         self.t = 0
@@ -307,6 +308,8 @@ class SynthSource:
     def read(self):
         if self.t0 is None:
             self.t0 = time.monotonic()
+        if self.stall_after is not None and time.monotonic() - self.t0 > self.stall_after:
+            time.sleep(3600)  # simulate a hung SDR driver
         due = self.t0 + (self.t + self.n) / self.fs
         delay = due - time.monotonic()
         if delay > 0:

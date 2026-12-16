@@ -565,6 +565,10 @@ function ffmpegArgs(m) {
 // Packets wait in our own queue (so it can be trimmed); if more than max_latency_ms piles up,
 // the oldest are dropped down to a small jitter buffer and playback is live again.
 const JITTER_FRAMES = 3; // dshow delivers ~50 ms chunks; keep this much to ride through them
+// Watchdog: sources produce audio continuously (silence included). If nothing comes out for this
+// long, something hung without exiting (SDR driver, a pipe); kill it so the normal restart runs.
+const STALL_MS = 8000;
+const STARTUP_GRACE_MS = 20000;
 
 // Receiver mappings: `rxState` is the tuning to start receiver.py with; the returned
 // object's `rx` is the running RxProcess (for /freq etc.).
@@ -592,8 +596,20 @@ function startSource(m, onExit, rxState = null) {
   let lastDropLog = 0;
   let stopped = false;
 
+  const started = Date.now();
+  let lastPkt = 0;
+  const watchdog = setInterval(() => {
+    const since = lastPkt ? Date.now() - lastPkt : Date.now() - started;
+    if (since < (lastPkt ? m.stallMs ?? STALL_MS : STARTUP_GRACE_MS)) return;
+    clearInterval(watchdog);
+    log(m.name, `no audio for ${Math.round(since / 1000)} s (${rx ? "receiver" : "capture"} hung); restarting it`);
+    rx?.stop();
+    ff.kill();
+  }, 1000);
+
   ff.stdout.pipe(demux);
   demux.on("data", (pkt) => {
+    lastPkt = Date.now();
     if (wanting) {
       wanting = false;
       out.push(pkt);
@@ -624,6 +640,7 @@ function startSource(m, onExit, rxState = null) {
     onExit(why);
   };
   ff.on("close", (code, sig) => {
+    clearInterval(watchdog);
     out.push(null);
     rx?.stop();
     exit(`ffmpeg exited (${sig ?? code})`);
@@ -636,6 +653,7 @@ function startSource(m, onExit, rxState = null) {
     queued: () => queue.length + out.readableLength,
     stop() {
       stopped = true;
+      clearInterval(watchdog);
       rx?.stop();
       ff.kill();
       out.destroy();
