@@ -184,11 +184,17 @@ whole service goes back to the config's default.
    autostart. Only one program can hold an SDR.
 2. **Install radioconda** (Python + numpy + scipy + SoapySDR with the Airspy driver, all
    prebuilt): download the Windows installer from
-   <https://github.com/ryanvolz/radioconda/releases> and install it **for your user** (default
-   `C:\Users\<you>\radioconda`).
+   <https://github.com/ryanvolz/radioconda/releases> and run it. Where it lands depends on the
+   installer's choice ("All Users" -> `C:\ProgramData\radioconda`, "Just Me" -> under your user
+   folder). Find its `python.exe`:
+   ```powershell
+   Get-ChildItem C:\ProgramData\radioconda\python.exe, $env:USERPROFILE\radioconda\python.exe, $env:LOCALAPPDATA\radioconda\python.exe -ErrorAction SilentlyContinue | Select FullName
+   ```
+   That full path is what goes in `python:` below (a wrong one shows up in the log as
+   `could not start receiver (...): spawn ... ENOENT`).
 3. **Check it sees the SDR.** In the folder of this README:
    ```powershell
-   C:\Users\<you>\radioconda\python.exe receiver.py --probe
+   <path to radioconda's python.exe> receiver.py --probe
    ```
    You should get `device: driver=airspy,...` with sample rates `3e+06, 6e+06` and a gain range.
    "No SDRs found" = something else still has it open, or the Airspy's USB driver is missing
