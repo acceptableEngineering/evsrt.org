@@ -9,7 +9,7 @@ import { test } from "node:test";
 
 import {
   commandDefs, describe, ffmpegArgs, helpText, loadConfig, parseDb, parseDshowDevices, parseFreq, parseMode,
-  parseCron, parseScanner, parseSchedule, planCommand, scannerPlan, startSource, suggest, zonedParts,
+  parseCron, parseScanner, parseSchedule, planCommand, RxProcess, scannerPlan, startSource, suggest, zonedParts,
 } from "../bot.js";
 
 const tone = ["-re", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"];
@@ -314,4 +314,14 @@ test("watchdog: a receiver that hangs (no exit) is killed so the source restarts
   assert.match(why, /exited/);
   const took = Date.now() - t0;
   assert.ok(took > 2500 && took < 9000, `restart after ${took} ms`);
+});
+
+test("receiver replies are found even with SoapySDR status characters glued on (OOOO@@ ...)", async () => {
+  const fake = { name: "t", pending: new Map() };
+  const got = new Promise((resolve) => fake.pending.set(3, { resolve, reject() {}, timer: null, sent: Date.now() }));
+  RxProcess.prototype.onLine.call(fake, 'OOOOOOOO@@ {"id": 3, "ok": true, "state": {"freq": 446000000.0, "mode": "fm", "squelch": -66.0, "gain": 15.0, "level": -86.1, "open": false}, "queued_ms": 15}');
+  const r = await got;
+  assert.equal(r.ok, true);
+  assert.equal(r.state.freq, 446);
+  assert.equal(fake.pending.size, 0);
 });

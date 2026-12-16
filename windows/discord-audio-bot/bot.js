@@ -493,14 +493,17 @@ class RxProcess {
   }
 
   onLine(line) {
-    if (!line.startsWith("@@ ")) {
-      if (line.trim()) log(this.name, `receiver: ${line.trim()}`);
-      return;
-    }
+    // SoapySDR prints bare status characters ("O" = overflow) without a newline, so a reply can
+    // arrive as "OOOO@@ {...}": look for the marker anywhere in the line.
+    const at = line.indexOf("@@ ");
+    const before = (at < 0 ? line : line.slice(0, at)).trim();
+    if (before) log(this.name, `receiver: ${before}`);
+    if (at < 0) return;
     let msg;
     try {
-      msg = JSON.parse(line.slice(3));
+      msg = JSON.parse(line.slice(at + 3));
     } catch {
+      log(this.name, `receiver: unreadable reply: ${line.slice(at, at + 200)}`);
       return;
     }
     if (msg.fatal) log(this.name, `receiver failed: ${msg.fatal}`);
@@ -985,7 +988,7 @@ async function main() {
 
 export {
   commandDefs, describe, ffmpegArgs, helpText, loadConfig, parseDb, parseDshowDevices, parseFreq, parseMode,
-  parseCron, parseScanner, parseSchedule, planCommand, scannerPlan, startSource, suggest, zonedParts,
+  parseCron, parseScanner, parseSchedule, planCommand, RxProcess, scannerPlan, startSource, suggest, zonedParts,
 };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

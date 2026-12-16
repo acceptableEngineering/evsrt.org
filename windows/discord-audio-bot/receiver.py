@@ -49,7 +49,9 @@ def log(msg):
 
 
 def emit(obj):
-    print("@@ " + json.dumps(obj), file=sys.stderr, flush=True)
+    # Leading newline: SoapySDR writes bare "O"/"U" status characters to stderr with no newline,
+    # which would otherwise glue onto the start of this line. bot.js also finds "@@ " mid-line.
+    print("\n@@ " + json.dumps(obj), file=sys.stderr, flush=True)
 
 
 # --------------------------------------------------------------------------- DSP
@@ -104,6 +106,7 @@ class Channel:
         self.stage1 = FirDecimator(signal.firwin(n1 | 1, 20_000, window=("kaiser", beta), fs=self.fs).astype(np.float32), d1)
         self.stage2 = FirDecimator(lowpass(8 * d2 * 4 + 1, 10_500, r1), d2) if d2 > 1 else None
         self.offset = 0.0     # Hz, channel position relative to the hardware centre
+        self._nco, self._nco_key = None, None
         self.phase = 0.0
         self.deemph_us = float(deemph_us)
         self.squelch_db = float(squelch_db)
@@ -156,9 +159,12 @@ class Channel:
         """iq: complex64 block at fs. Returns float32 audio (-1..1) at IF_RATE."""
         n = len(iq)
         if self.offset:
+            # Mixer: a cached unit-phasor table for this block length, rotated by the running phase.
             step = -2 * np.pi * self.offset / self.fs
-            ph = self.phase + step * np.arange(n)
-            iq = iq * np.exp(1j * ph).astype(np.complex64)
+            if self._nco_key != (step, n):
+                self._nco = np.exp(1j * step * np.arange(n)).astype(np.complex64)
+                self._nco_key = (step, n)
+            iq = iq * (self._nco * np.complex64(np.exp(1j * self.phase)))
             self.phase = float((self.phase + step * n) % (2 * np.pi))
         x = self.stage1(iq)
         if self.stage2:
@@ -241,7 +247,12 @@ class SoapySource:
         r = self.dev.getGainRange(SOAPY_SDR_RX, 0)
         self.gain_range = (r.minimum(), r.maximum())
         self.set_gain(gain)
-        self.stream = self.dev.setupStream(SOAPY_SDR_RX, SOAPY_SDR_CF32)
+        # More driver-side buffering than the default so a brief stall (Windows scheduling, GC)
+        # doesn't drop samples. Unknown keys are ignored by other drivers.
+        try:
+            self.stream = self.dev.setupStream(SOAPY_SDR_RX, SOAPY_SDR_CF32, [0], {"buffers": "64"})
+        except Exception:
+            self.stream = self.dev.setupStream(SOAPY_SDR_RX, SOAPY_SDR_CF32)
         self.dev.activateStream(self.stream)
         self.n = int(round(fs * BLOCK_S))
         self.buf = np.zeros(self.n, np.complex64)

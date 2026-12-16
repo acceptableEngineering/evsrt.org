@@ -137,7 +137,7 @@ class Control(unittest.TestCase):
             R.handle(rx, json.dumps({"id": 2, "cmd": "set", "mode": "xyz"}))
             R.handle(rx, json.dumps({"id": 3, "cmd": "set", "gain": 99}))
             R.handle(rx, json.dumps({"id": 4, "cmd": "status"}))
-        replies = [json.loads(line[3:]) for line in err.getvalue().splitlines()]
+        replies = [json.loads(line[3:]) for line in err.getvalue().splitlines() if line.startswith("@@ ")]
         self.assertTrue(replies[0]["ok"])
         self.assertEqual(replies[0]["state"]["mode"], "am")
         self.assertEqual(replies[0]["state"]["freq"], 147.0e6)
