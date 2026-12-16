@@ -197,7 +197,12 @@ whole service goes back to the config's default.
    `config.example.yaml`): set `python:` to the full path of radioconda's `python.exe`, and the
    bot's `channel_id` / `token_env` like any mapping.
 5. **Allow the `/scanner` command**: re-run the bot's invite URL with the **applications.commands**
-   scope added (Discord setup step 4). It replaces the old authorization; nothing else changes.
+   scope added (Discord setup step 4), for the bot whose token this mapping uses. Tick only
+   **bot** and **applications.commands** (any other scope makes it demand a Redirect URI).
+   Discord says the bot is already in the server; authorize anyway. It isn't kicked, and its roles
+   and channel overrides stay. Leave **General Information → Interactions Endpoint URL** blank:
+   if it's set, Discord sends commands there instead of to the bot. Users need **Use Application
+   Commands** in the channel (on by default).
    The bot registers its commands for your server when it starts; the log says
    `slash commands registered` (this also removes any commands an older version registered).
 6. `npm start` to try it, then `Restart-Service DiscordAudioBot`.
