@@ -215,9 +215,98 @@ function parseReceiver(r, where, defaults) {
     bands: bandsN,
     presets,
     idleRevertMin: idle,
+    resetSchedule: parseSchedule(r.reset_schedule, `${where}.reset_schedule`),
     default: { freq: def.freq, mode: def.mode, squelch: squelch(r.squelch_db ?? -66, where), gain },
     synth: r.synth ? String(r.synth) : null, // tests only: receiver.py --synth
   };
+}
+
+// ---------------------------------------------------------------- scheduled resets
+// Five-field cron ("minute hour day-of-month month day-of-week") evaluated in a named time zone.
+// Fields take *, lists, ranges and steps; months JAN-DEC and days SUN-SAT by name; and
+// day-of-week "SUN#1" = first Sunday of the month (Quartz-style). As in standard cron, if both
+// day fields are restricted a time matches when EITHER does.
+
+const DOW = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
+const MON = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+
+function cronField(text, lo, hi, names = {}) {
+  const num = (s) => {
+    const v = names[s.toLowerCase()] ?? (/^\d+$/.test(s) ? Number(s) : NaN);
+    if (!(v >= lo && v <= hi)) throw new Error(`"${s}" is not in ${lo}-${hi}`);
+    return v;
+  };
+  const set = new Set();
+  for (const part of text.split(",")) {
+    const m = part.match(/^(\*|[a-z0-9]+(?:-[a-z0-9]+)?)(?:\/(\d+))?$/i);
+    if (!m) throw new Error(`can't read "${part}"`);
+    const [a, b] = m[1] === "*" ? [lo, hi] : m[1].includes("-") ? m[1].split("-").map(num) : [num(m[1]), m[2] ? hi : num(m[1])];
+    const step = Number(m[2] ?? 1);
+    if (!(step >= 1) || a > b) throw new Error(`can't read "${part}"`);
+    for (let v = a; v <= b; v += step) set.add(v);
+  }
+  return set;
+}
+
+function parseCron(expr) {
+  const f = String(expr ?? "").trim().split(/\s+/);
+  if (f.length !== 5) throw new Error(`"${expr}" needs 5 fields: minute hour day-of-month month day-of-week`);
+  const minute = cronField(f[0], 0, 59);
+  const hour = cronField(f[1], 0, 23);
+  const dom = cronField(f[2], 1, 31);
+  const month = cronField(f[3], 1, 12, MON);
+  const nth = []; // [weekday, n] from "SUN#1"
+  const plain = f[4].split(",").filter((part) => {
+    const m = part.match(/^([a-z0-9]+)#([1-5])$/i);
+    if (!m) return true;
+    nth.push([[...cronField(m[1], 0, 7, DOW)][0] % 7, Number(m[2])]);
+    return false;
+  });
+  const dow = plain.length ? new Set([...cronField(plain.join(","), 0, 7, DOW)].map((d) => d % 7)) : new Set();
+  const domAny = f[2] === "*";
+  const dowAny = f[4] === "*";
+  return (t) => {
+    if (!minute.has(t.minute) || !hour.has(t.hour) || !month.has(t.month)) return false;
+    const dowHit = dow.has(t.weekday) || nth.some(([d, n]) => d === t.weekday && Math.ceil(t.day / 7) === n);
+    if (domAny && dowAny) return true;
+    if (domAny) return dowHit;
+    if (dowAny) return dom.has(t.day);
+    return dom.has(t.day) || dowHit;
+  };
+}
+
+// Wall-clock fields of `date` in time zone `tz` (e.g. America/Los_Angeles; DST handled by Intl).
+function zonedParts(date, tz) {
+  const parts = {};
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric",
+    hour: "numeric", minute: "numeric", weekday: "short",
+  });
+  for (const { type, value } of fmt.formatToParts(date)) parts[type] = value;
+  return {
+    year: Number(parts.year), month: Number(parts.month), day: Number(parts.day),
+    hour: Number(parts.hour), minute: Number(parts.minute), weekday: DOW[parts.weekday.toLowerCase()],
+  };
+}
+
+function parseSchedule(s, where) {
+  if (!s) return null;
+  const tz = String(s.timezone ?? "America/Los_Angeles");
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+  } catch {
+    throw new Error(`${where}.timezone: unknown time zone "${tz}" (e.g. America/Los_Angeles)`);
+  }
+  const at = Array.isArray(s.at) ? s.at : [s.at];
+  if (!at.length || at.some((x) => !x)) throw new Error(`${where}.at: list of cron times, e.g. "0 0 * * *" (midnight)`);
+  const matchers = at.map((expr) => {
+    try {
+      return parseCron(expr);
+    } catch (e) {
+      throw new Error(`${where}.at: ${e.message}`);
+    }
+  });
+  return { tz, at: at.map(String), due: (date) => { const p = zonedParts(date, tz); return matchers.some((m) => m(p)); } };
 }
 
 // ---------------------------------------------------------------- receiver control
@@ -562,6 +651,7 @@ class Bridge {
     this.stopping = false;
     this.rxState = m.receiver ? { ...m.receiver.default } : null; // survives receiver restarts
     this.idleTimer = null;
+    this.scheduleTimer = null;
     this.client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
     // Never pause for lack of listeners: keep draining the source so it stays live, and so
     // nothing piles up while the voice connection is reconnecting.
@@ -577,7 +667,10 @@ class Bridge {
       log(this.m.name, `logged in as ${c.user.tag}`);
       this.startSource();
       this.join().catch((e) => this.rejoinLater(e.message));
-      if (this.m.receiver) this.registerCommands();
+      if (this.m.receiver) {
+        this.registerCommands();
+        this.runSchedule();
+      }
     });
     this.client.on(Events.Error, (e) => log(this.m.name, `gateway error: ${e.message}`));
     if (this.m.receiver) {
@@ -671,6 +764,37 @@ class Bridge {
   }
 
   // Optional: after idle_revert_min with no changes, go back to the default channel.
+  // reset_schedule: back to the default at the configured times. Silent (log only).
+  runSchedule() {
+    const sched = this.m.receiver.resetSchedule;
+    if (!sched) return;
+    log(this.m.name, `scheduled resets (${sched.tz}): ${sched.at.join(" | ")}`);
+    let lastFired = 0;
+    const tick = () => {
+      if (this.stopping) return;
+      const now = new Date();
+      const minute = Math.floor(now.getTime() / 60_000);
+      if (minute !== lastFired && sched.due(now)) {
+        lastFired = minute;
+        this.scheduledReset();
+      }
+      this.scheduleTimer = setTimeout(tick, 60_000 - (now.getTime() % 60_000) + 500); // just after each minute
+    };
+    tick();
+  }
+
+  async scheduledReset() {
+    const d = this.m.receiver.default;
+    this.rxState = { ...d }; // also what a restart would come back on
+    try {
+      const reply = await this.source?.rx?.request({ cmd: "set", ...d });
+      if (reply?.state) this.keepState(reply.state);
+      log(this.m.name, `scheduled reset: ${reply?.ok ? describe(reply.state) : `failed (${reply?.error ?? "receiver not running"}); applies on restart`}`);
+    } catch (e) {
+      log(this.m.name, `scheduled reset: ${e.message}; applies on restart`);
+    }
+  }
+
   armIdleRevert() {
     const min = this.m.receiver.idleRevertMin;
     clearTimeout(this.idleTimer);
@@ -757,6 +881,7 @@ class Bridge {
     clearTimeout(this.restartTimer);
     clearTimeout(this.rejoinTimer);
     clearTimeout(this.idleTimer);
+    clearTimeout(this.scheduleTimer);
     this.source?.stop();
     this.player.stop(true);
     this.connection?.destroy();
@@ -833,7 +958,7 @@ async function main() {
 
 export {
   commandDefs, describe, ffmpegArgs, helpText, loadConfig, parseDb, parseDshowDevices, parseFreq, parseMode,
-  parseScanner, planCommand, scannerPlan, startSource, suggest,
+  parseCron, parseScanner, parseSchedule, planCommand, scannerPlan, startSource, suggest, zonedParts,
 };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

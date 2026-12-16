@@ -234,7 +234,23 @@ mappings. After editing the config: `Restart-Service DiscordAudioBot`.
 | `bands_mhz`       | 2 m, 1.25 m, 70 cm | `[low, high]` pairs; `/scanner freq` refuses anything outside them|
 | `presets`         | none              | `name: { frequency_mhz, mode, squelch_db }`, up to 25            |
 | `idle_revert_min` | `0`               | go back to the default after this many minutes without a change; 0 = never. Posts a notice (needs **Send Messages** in the channel) |
+| `reset_schedule`  | none              | `timezone` + `at:` list of cron times; silently back to the default at each (see below) |
 | `deemphasis_us`   | `530`             | FM de-emphasis time constant; 0 = off                            |
+
+`reset_schedule` example: every midnight, and 8 pm on the 1st and 3rd Sunday, Pacific time:
+
+```yaml
+      reset_schedule:
+        timezone: America/Los_Angeles   # any IANA zone; DST is handled
+        at:
+          - "0 0 * * *"
+          - "0 20 * * SUN#1,SUN#3"
+```
+
+Times are five-field cron (`minute hour day-of-month month day-of-week`): `*`, lists `1,15`,
+ranges `MON-FRI`, steps `*/30`, month and day names, and `SUN#1` = the first Sunday of the month.
+As in standard cron, if both day fields are set a time matches when either does. A scheduled
+reset posts nothing to Discord; it's in the log as `scheduled reset: ...`.
 
 Server and channel IDs, tokens and presets live only in your `config.yaml` / `.env` on the
 machine; neither file is in git.

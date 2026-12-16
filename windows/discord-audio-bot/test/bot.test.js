@@ -9,7 +9,7 @@ import { test } from "node:test";
 
 import {
   commandDefs, describe, ffmpegArgs, helpText, loadConfig, parseDb, parseDshowDevices, parseFreq, parseMode,
-  parseScanner, planCommand, scannerPlan, startSource, suggest,
+  parseCron, parseScanner, parseSchedule, planCommand, scannerPlan, startSource, suggest, zonedParts,
 } from "../bot.js";
 
 const tone = ["-re", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"];
@@ -262,4 +262,46 @@ test("config.example.yaml loads (placeholders, tokens from env)", () => {
   const r = c.mappings.find((m) => m.receiver).receiver;
   assert.deepEqual(r.default, { freq: 146.45, mode: "fm", squelch: -66, gain: 15 });
   assert.deepEqual(r.presets["weak-signal"], { freq: 144.2, mode: "usb", squelch: -150 });
+});
+
+// ---------------------------------------------------------------- scheduled resets
+
+test("schedule: midnight PT daily + 8 pm PT on the 1st and 3rd Sunday (DST-aware)", () => {
+  const s = parseSchedule({ timezone: "America/Los_Angeles", at: ["0 0 * * *", "0 20 * * SUN#1,SUN#3"] }, "x");
+  const due = (iso) => s.due(new Date(iso));
+  // Midnight PT: 08:00 UTC in winter (PST), 07:00 UTC in summer (PDT).
+  assert.equal(due("2026-12-17T08:00:30Z"), true);
+  assert.equal(due("2026-12-17T08:01:00Z"), false);
+  assert.equal(due("2026-12-17T00:00:00Z"), false); // UTC midnight is 4 pm PT
+  assert.equal(due("2026-07-10T07:00:00Z"), true);
+  // December 2026 Sundays: 6th (1st), 13th (2nd), 20th (3rd), 27th (4th). 8 pm PST = 04:00 UTC next day.
+  assert.equal(due("2026-12-07T04:00:00Z"), true);
+  assert.equal(due("2026-12-14T04:00:00Z"), false);
+  assert.equal(due("2026-12-21T04:00:00Z"), true);
+  assert.equal(due("2026-12-28T04:00:00Z"), false);
+  assert.equal(due("2026-12-07T05:00:00Z"), false); // 9 pm
+  // July 2026 Sundays: 5th (1st), 19th (3rd). 8 pm PDT = 03:00 UTC next day.
+  assert.equal(due("2026-07-06T03:00:00Z"), true);
+  assert.equal(due("2026-07-20T03:00:00Z"), true);
+  assert.equal(due("2026-07-13T03:00:00Z"), false);
+});
+
+test("schedule: cron fields, names, steps, and config errors", () => {
+  const at = (expr, p) => parseCron(expr)({ minute: 0, hour: 0, day: 1, month: 1, weekday: 0, ...p });
+  assert.equal(at("*/15 * * * *", { minute: 45 }), true);
+  assert.equal(at("*/15 * * * *", { minute: 50 }), false);
+  assert.equal(at("0 9-17 * * MON-FRI", { hour: 12, weekday: 3 }), true);
+  assert.equal(at("0 9-17 * * MON-FRI", { hour: 12, weekday: 6 }), false);
+  assert.equal(at("0 0 1 JAN,jul *", { month: 7 }), true);
+  assert.equal(at("0 0 * * 7", { weekday: 0 }), true); // 7 = Sunday too
+  assert.equal(at("0 0 15 * MON", { day: 15, weekday: 2 }), true); // both day fields: either matches
+  assert.equal(zonedParts(new Date("2026-12-16T20:52:00Z"), "America/Los_Angeles").hour, 12);
+  for (const bad of ["0 0 * *", "61 * * * *", "0 0 * * FUNDAY", "0 0 * * SUN#6", "x y z a b"]) {
+    assert.throws(() => parseCron(bad), Error, bad);
+  }
+  assert.throws(() => parseSchedule({ timezone: "Mars/Olympus", at: ["0 0 * * *"] }, "r"), /unknown time zone/);
+  assert.throws(() => parseSchedule({ at: [] }, "r"), /list of cron times/);
+  const c = loadConfig(writeCfg(rxYaml('      reset_schedule:\n        timezone: America/Los_Angeles\n        at: ["0 0 * * *", "0 20 * * SUN#1,SUN#3"]\n'), "T_RX=abc\n"));
+  assert.equal(c.mappings[0].receiver.resetSchedule.at.length, 2);
+  assert.equal(loadConfig(writeCfg(rxYaml(), "T_RX=abc\n")).mappings[0].receiver.resetSchedule, null);
 });

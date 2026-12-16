@@ -50,4 +50,9 @@ mappings:
         calling: { frequency_mhz: 146.52, mode: fm }
         weak-signal: { frequency_mhz: 144.2, mode: usb, squelch_db: off }
       idle_revert_min: 0              # back to the default after this many idle minutes; 0 = never
+      reset_schedule:                 # optional: silently back to the default at these times
+        timezone: America/Los_Angeles
+        at:                           # cron: minute hour day-of-month month day-of-week
+          - "0 0 * * *"               # every midnight
+          - "0 20 * * SUN#1,SUN#3"    # 8 pm on the 1st and 3rd Sunday of the month
       # deemphasis_us: 530            # FM de-emphasis; 0 = off
