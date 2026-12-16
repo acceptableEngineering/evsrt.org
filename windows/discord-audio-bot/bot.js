@@ -161,6 +161,7 @@ function parseDb(input, what) {
 }
 
 // SDR frequency correction in parts per million; + = the SDR listens low (tunes it up).
+// Config only (per device), deliberately not a /scanner command.
 function parsePpm(input, where = "ppm") {
   const s = String(input ?? "").trim().toLowerCase().replace(/[\u2212\u2013]/g, "-").replace(/\s*ppm$/, "");
   const v = Number(s);
@@ -336,8 +337,6 @@ function planCommand(rcv, state, name, opts = {}) {
         return { set: { mode: parseMode(opts.mode, state.freq) } };
       case "squelch":
         return { set: { squelch: parseDb(opts.db, "squelch") } };
-      case "ppm":
-        return { set: { ppm: parsePpm(opts.ppm, "ppm") } };
       case "gain":
         return { set: { gain: parseDb(opts.db, "gain") } };
       case "preset": {
@@ -380,7 +379,6 @@ const VERBS = {
   mode: "mode", m: "mode",
   squelch: "squelch", sq: "squelch", sql: "squelch",
   gain: "gain", g: "gain",
-  ppm: "ppm", cal: "ppm", calibrate: "ppm",
   preset: "preset", p: "preset",
   status: "status", st: "status", s: "status", info: "status",
   reset: "reset", default: "reset", home: "reset",
@@ -418,7 +416,6 @@ function parseScanner(rcv, text) {
   }
   if (verb === "mode") return { name: "mode", opts: { mode: arg } };
   if (verb === "preset") return { name: "preset", opts: { name: arg } };
-  if (verb === "ppm") return { name: "ppm", opts: { ppm: arg } };
   return { name: verb, opts: { db: arg } };
 }
 
@@ -435,7 +432,6 @@ function helpText(rcv, state) {
     "`/scanner freq 146.52` · `/scanner freq 146.52 fm` · or just `/scanner 146.52`",
     "`/scanner mode fm|am|ssb|usb|lsb` (ssb = LSB below 10 MHz, USB above)",
     "`/scanner squelch -66` (`off` = always open) · `/scanner gain 15`",
-    "`/scanner ppm 3.4` SDR frequency calibration (+ if you have to tune your radio low for it to sound right)",
     "`/scanner status` (signal level, only you see it) · `/scanner reset` (back to default)",
   ];
   const presets = Object.keys(rcv.presets);
@@ -461,7 +457,7 @@ function suggest(rcv, typed) {
   const presets = Object.keys(rcv.presets);
   if (words.length <= 1) {
     const k = presetKey(words[0]);
-    const verbs = ["freq ", "mode ", "squelch ", "gain ", ...(presets.length ? ["preset "] : []), "status", "reset", "help", "ppm "];
+    const verbs = ["freq ", "mode ", "squelch ", "gain ", ...(presets.length ? ["preset "] : []), "status", "reset", "help"];
     return [...verbs, ...presets].filter((v) => presetKey(v).startsWith(k)).slice(0, 25).map(opt);
   }
   const verb = VERBS[words[0].toLowerCase()];

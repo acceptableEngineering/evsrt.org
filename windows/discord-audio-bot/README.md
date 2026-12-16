@@ -159,7 +159,6 @@ sub-commands, so the text after `/scanner` is parsed by the bot; it autocomplete
 | `/scanner mode <mode>`            | `fm`, `am`, `ssb`, `usb`, `lsb` (`ssb` = LSB below 10 MHz, USB above) |
 | `/scanner squelch -66`            | threshold in dB; `off` = always open                                 |
 | `/scanner gain 15`                | SDR gain in dB (Airspy 0..45)                                        |
-| `/scanner ppm 3.4`                | SDR frequency calibration (see below); not changed by reset          |
 | `/scanner preset <name>`          | jump to a config preset. Shortcut: `/scanner <name>`                 |
 | `/scanner status`                 | frequency, mode, squelch, gain, live signal level, open/squelched    |
 | `/scanner reset`                  | back to the config's default                                         |
@@ -180,9 +179,10 @@ starting point and may need a few dB either way.
 matter for FM but makes SSB sound high- or low-pitched. Find a transmitter you trust to be on
 frequency (a TCXO rig) and transmit USB on a known frequency. If you have to move that radio
 **down** by X Hz for it to sound right, the SDR listens low: set `ppm` to **+X ÷ MHz**
-(e.g. 500 Hz low at 146.45 MHz → `/scanner ppm 3.4`). Move it **up** → negative. Adjust live
-with `/scanner ppm`, then put the value in `ppm:` in config.yaml so restarts keep it. Make sure
-it's the SDR that's off and not the test radio: check against a second radio or a known-good station.
+(e.g. 500 Hz low at 146.45 MHz → `ppm: 3.4`). Move it **up** → negative. It's a property of
+the SDR, so it lives only in config.yaml (restart to apply), not in `/scanner`; resets don't touch
+it and `/scanner status` shows it. Make sure it's the SDR that's off and not the test radio: check
+against a second radio or a known-good station.
 
 **Restarts.** If the receiver or ffmpeg dies, it restarts on the current tuning. A restart of the
 whole service goes back to the config's default.
