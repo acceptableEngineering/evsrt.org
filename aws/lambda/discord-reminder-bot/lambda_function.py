@@ -4,17 +4,13 @@ import requests
 from datetime import datetime
 from zoneinfo import ZoneInfo  # Python 3.9+
 
-# NoHo Scanner (a voice channel) as a masked link: always reads "NoHo Scanner", and opens
-# the channel on click. A bare <#channel_id> mention rendered as "#unknown".
-SCANNER = "[NoHo Scanner](<https://discord.com/channels/1378912345262391448/1581034269449392151>)"
-
 SCHEDULES = [
     {
         "name": "EVSRT Reminder",
         "days_of_week": [6],
         "week_of_month": [1, 3],
         "hour": 12,
-        "message": "@everyone ⚠️ **EVSRT Tonight**\nWon't you join us at 9pm on 146.450 MHz?\nPS: You can check your audio and/or listen live in " + SCANNER + " (live scanner feed of .45)",
+        "message": "@everyone ⚠️ **EVSRT Tonight**\nWon't you join us at 9pm on 146.450 MHz?\nPS: You can check your audio and/or listen live in the **NoHo Scanner** voice channel (live scanner feed of .45)",
         "channel": "evsrt",
     },
     {
@@ -22,7 +18,7 @@ SCHEDULES = [
         "days_of_week": [6],
         "week_of_month": [1, 3],
         "hour": 21,
-        "message": "@everyone 🚨 **EVSRT Starting NOW!**\nBe there, and be square: 146.450 MHz, FM, no PL. [Log Sheet](<https://docs.google.com/spreadsheets/d/1PBsWHHV3D8bmO1gaDfxEkkpriymMZxA0sGjpjUOCcxI/edit?gid=0#gid=0>)\nPS: You can check your audio and/or listen live in " + SCANNER + " (live scanner feed of .45)",
+        "message": "@everyone 🚨 **EVSRT Starting NOW!**\nBe there, and be square: 146.450 MHz, FM, no PL. [Log Sheet](<https://docs.google.com/spreadsheets/d/1PBsWHHV3D8bmO1gaDfxEkkpriymMZxA0sGjpjUOCcxI/edit?gid=0#gid=0>)\nPS: You can check your audio and/or listen live in the **NoHo Scanner** voice channel (live scanner feed of .45)",
         "channel": "evsrt",
     },
 ]
