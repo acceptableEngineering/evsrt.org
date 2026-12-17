@@ -4,8 +4,9 @@ import requests
 from datetime import datetime
 from zoneinfo import ZoneInfo  # Python 3.9+
 
-# Discord renders <#channel_id> as a clickable link to the channel ("NoHo Scanner").
-SCANNER = "<#1581034269449392151>"
+# NoHo Scanner (a voice channel) as a masked link: always reads "NoHo Scanner", and opens
+# the channel on click. A bare <#channel_id> mention rendered as "#unknown".
+SCANNER = "[NoHo Scanner](<https://discord.com/channels/1378912345262391448/1581034269449392151>)"
 
 SCHEDULES = [
     {
