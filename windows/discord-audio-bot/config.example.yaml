@@ -38,7 +38,7 @@ mappings:
       device: "driver=airspy"         # SoapySDR device; list them with: python receiver.py --probe
       sample_rate: 3000000            # Airspy Mini: 3000000 or 6000000
       frequency_mhz: 146.45           # default channel (also what /scanner reset goes back to)
-      mode: fm                        # fm, am, ssb, usb, lsb
+      mode: fm                        # fm, am, ssb, usb, lsb, cw
       squelch_db: -66                 # -150 (or "off") = always open; /scanner status shows the signal level
       gain_db: 15                     # SDR gain; Airspy range 0..45
       ppm: 0                          # SDR frequency calibration; README "Frequency calibration"

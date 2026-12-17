@@ -157,6 +157,8 @@ test("/scanner: one command, bare = help, text parsed into commands", () => {
     ["mode F.M.", { set: { mode: "fm" } }],
     ["mode Upper sideband", { set: { mode: "usb" } }],
     ["mode ssb", { set: { mode: "usb" } }],
+    ["mode cw", { set: { mode: "cw" } }],
+    ["freq 144.05 cw", { set: { freq: 144.05, mode: "cw" } }],
     ["squelch -66 dB", { set: { squelch: -66 } }],
     ["sq off", { set: { squelch: -150 } }],
     ["gain 20", { set: { gain: 20 } }],
@@ -186,7 +188,7 @@ test("/scanner: help text and autocomplete", () => {
   assert.deepEqual(v("s"), ["squelch ", "status"]);
   assert.deepEqual(v("h"), ["help", "hangout"]);
   assert.equal(v("").length, 9); // 8 command words + 1 preset
-  assert.deepEqual(v("mode "), ["mode fm", "mode am", "mode ssb", "mode usb", "mode lsb"]);
+  assert.deepEqual(v("mode "), ["mode fm", "mode am", "mode ssb", "mode usb", "mode lsb", "mode cw"]);
   assert.deepEqual(v("mode u"), ["mode usb"]);
   assert.deepEqual(v("preset ha"), ["preset hangout"]);
   assert.deepEqual(v("freq 146.5"), ["freq 146.5"]);
@@ -233,7 +235,8 @@ test("parsing: modes as people type them", () => {
   assert.equal(parseMode("s.s.b.", 144.2), "usb");
   assert.equal(parseMode("Upper sideband", 7.2), "usb");
   assert.equal(parseMode("LSB", 144.2), "lsb");
-  for (const s of ["wfm", "cw", "", "dmr"]) assert.throws(() => parseMode(s, 146.45), /isn't one I know/, s);
+  for (const s of ["cw", "CW", "C.W.", "morse"]) assert.equal(parseMode(s, 7.03), "cw", s);
+  for (const s of ["wfm", "", "dmr"]) assert.throws(() => parseMode(s, 146.45), /isn't one I know/, s);
 });
 
 test("parsing: dB values", () => {

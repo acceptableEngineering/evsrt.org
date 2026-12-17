@@ -77,6 +77,20 @@ class DSP(unittest.TestCase):
         lsb = run(self.chan("lsb"), "lsb", 100_000)
         self.assertAlmostEqual(dominant_hz(lsb), 1000, delta=15)
 
+    def test_cw_carrier_on_dial_is_heard_at_pitch(self):
+        a = run(self.chan("cw"), "cw", 100_000)
+        self.assertAlmostEqual(dominant_hz(a), R.CW_PITCH, delta=15)
+        self.assertGreater(rms(a), 0.05)
+
+    def test_cw_filter_is_narrow(self):
+        # A carrier 600 Hz up: USB passes it as a 600 Hz tone, the CW filter (+-250 Hz) cuts it.
+        c = self.chan("cw", squelch=-150)
+        run(c, "cw", 100_000 + 600, level=-40)
+        self.assertLess(c.level_db(), -40 - 30)
+        on = self.chan("cw", squelch=-150)
+        run(on, "cw", 100_000, level=-40)
+        self.assertAlmostEqual(on.level_db(), -40, delta=2)
+
     def test_off_channel_signal_is_rejected(self):
         c = self.chan("fm")
         a = run(c, "fm", 100_000 + 25_000)  # neighbour channel 25 kHz away

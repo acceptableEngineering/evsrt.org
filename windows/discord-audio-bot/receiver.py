@@ -37,7 +37,8 @@ from scipy import signal
 IF_RATE = 24_000          # complex channel rate, and the audio rate written to stdout
 BLOCK_S = 0.02            # 20 ms per processing block (matches Discord's frame size)
 TUNE_OFFSET = 100_000     # keep the channel 100 kHz off the hardware centre (away from DC/IQ spurs)
-MODES = ("fm", "am", "usb", "lsb")
+MODES = ("fm", "am", "usb", "lsb", "cw")
+CW_PITCH = 700            # Hz: a CW carrier on the dial frequency is heard as this tone
 FM_DEVIATION = 5_000      # amateur / land-mobile NBFM peak deviation; sets the audio level
 SQUELCH_HYST_DB = 3.0     # close only once the level falls this far below the threshold
 SQUELCH_HANG_S = 0.3      # ... and stays there this long (no chopping between syllables)
@@ -126,6 +127,9 @@ class Channel:
             taps = lowpass(97, 8_000, fs)
         elif mode == "am":
             taps = lowpass(129, 5_000, fs)
+        elif mode == "cw":
+            # 500 Hz wide, centred on the carrier; the BFO in demod() puts it at CW_PITCH.
+            taps = lowpass(385, 250, fs)
         else:
             # Complex band-pass, 250..3050 Hz on one side of the carrier only.
             n = np.arange(161) - 80
@@ -135,7 +139,7 @@ class Channel:
         self.chan_taps = taps
         self.chan_zi = np.zeros(len(taps) - 1, dtype=np.complex64)
         # Audio: 300-3000 Hz band-pass for FM (drops CTCSS/DCS tones), 100-3500 Hz for AM, 200-3000 for SSB.
-        lo, hi = {"fm": (300, 3_000), "am": (100, 3_500)}.get(mode, (200, 3_000))
+        lo, hi = {"fm": (300, 3_000), "am": (100, 3_500), "cw": (CW_PITCH - 250, CW_PITCH + 250)}.get(mode, (200, 3_000))
         self.audio_sos = signal.butter(4, [lo, hi], btype="bandpass", fs=fs, output="sos")
         self.audio_zi = signal.sosfilt_zi(self.audio_sos) * 0.0
         if mode == "fm" and self.deemph_us > 0:
@@ -146,6 +150,7 @@ class Channel:
             self.deemph = None
         self.deemph_zi = np.zeros(1)
         self.prev = np.complex64(0)
+        self.bfo_phase = 0.0
         self.agc = None  # set from the first block, then fast attack / slow release
 
     def set_offset(self, hz):
@@ -196,10 +201,16 @@ class Channel:
             return d * 0.5
         if self.mode == "am":
             return np.abs(x).astype(np.float64)
+        if self.mode == "cw":
+            # BFO: shift the (filtered, near-0 Hz) carrier up to CW_PITCH, then take the real part.
+            step = 2 * np.pi * CW_PITCH / IF_RATE
+            bfo = np.exp(1j * (self.bfo_phase + step * np.arange(len(x))))
+            self.bfo_phase = float((self.bfo_phase + step * len(x)) % (2 * np.pi))
+            return np.real(x * bfo).astype(np.float64)
         return np.real(x).astype(np.float64)
 
     def apply_agc(self, a):
-        """Peak AGC for AM/SSB: fast attack, ~6 dB/s release, ramped per block (no clicks)."""
+        """Peak AGC for AM/SSB/CW: fast attack, ~6 dB/s release, ramped per block (no clicks)."""
         peak = float(np.max(np.abs(a))) if len(a) else 0.0
         target, max_gain = 0.5, 10 ** (90 / 20)
         if self.agc is None:
@@ -346,6 +357,8 @@ def synth(mode, offset_hz, level_dbfs, fs, t0, n, rng, tone=1_000.0, noise_dbfs=
         sig = amp * np.exp(2j * np.pi * (offset_hz + tone) * t)
     elif mode == "lsb":
         sig = amp * np.exp(2j * np.pi * (offset_hz - tone) * t)
+    elif mode == "cw":
+        sig = amp * np.exp(2j * np.pi * offset_hz * t)  # key-down carrier on the dial frequency
     elif mode == "none":
         sig = np.zeros(n)
     else:
