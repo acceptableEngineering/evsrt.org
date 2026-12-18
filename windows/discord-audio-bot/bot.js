@@ -46,7 +46,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const FRAME_MS = 20; // Discord voice frame size; ffmpeg must emit exactly this
 const RECEIVER_PY = resolve(HERE, "receiver.py");
 const RX_RATE = 24000; // receiver.py's PCM output rate
-const MODES = ["fm", "am", "usb", "lsb"];
+const MODES = ["fm", "am", "usb", "lsb", "cw"];
 const SQUELCH_RANGE = [-150, 0];
 const DEFAULT_BANDS = [[144, 148], [222, 225], [420, 450]]; // 2 m, 1.25 m, 70 cm
 
@@ -139,8 +139,9 @@ function parseMode(input, mhz) {
     usb: "usb", upper: "usb", uppersideband: "usb", u: "usb",
     lsb: "lsb", lower: "lsb", lowersideband: "lsb", l: "lsb",
     ssb: "ssb", sideband: "ssb", singlesideband: "ssb",
+    cw: "cw", morse: "cw",
   }[s];
-  if (!m) throw new Error(`mode "${String(input ?? "").trim()}" isn't one I know; use fm, am, ssb, usb or lsb`);
+  if (!m) throw new Error(`mode "${String(input ?? "").trim()}" isn't one I know; use fm, am, ssb, usb, lsb or cw`);
   return m === "ssb" ? (mhz < 10 ? "lsb" : "usb") : m;
 }
 
@@ -430,7 +431,7 @@ function helpText(rcv, state) {
   const lines = [
     "**/scanner** controls the radio in this channel. Last command wins.",
     "`/scanner freq 146.52` · `/scanner freq 146.52 fm` · or just `/scanner 146.52`",
-    "`/scanner mode fm|am|ssb|usb|lsb` (ssb = LSB below 10 MHz, USB above)",
+    "`/scanner mode fm|am|ssb|usb|lsb|cw` (ssb = LSB below 10 MHz, USB above; cw = set the carrier frequency, heard as a 700 Hz tone)",
     "`/scanner squelch -66` (`off` = always open) · `/scanner gain 15`",
     "`/scanner status` (signal level, only you see it) · `/scanner reset` (back to default)",
   ];
@@ -463,7 +464,7 @@ function suggest(rcv, typed) {
   const verb = VERBS[words[0].toLowerCase()];
   const head = `${words[0]} `;
   const k = presetKey(words.slice(1).join(" "));
-  const list = verb === "mode" ? ["fm", "am", "ssb", "usb", "lsb"] : verb === "preset" ? presets : verb === "squelch" ? ["-66", "-70", "-80", "off"] : [];
+  const list = verb === "mode" ? ["fm", "am", "ssb", "usb", "lsb", "cw"] : verb === "preset" ? presets : verb === "squelch" ? ["-66", "-70", "-80", "off"] : [];
   const hits = list.filter((v) => presetKey(v).startsWith(k)).slice(0, 25).map((v) => opt(head + v));
   return hits.length ? hits : [opt(s.slice(0, 100))];
 }

@@ -156,7 +156,7 @@ sub-commands, so the text after `/scanner` is parsed by the bot; it autocomplete
 |-----------------------------------|----------------------------------------------------------------------|
 | `/scanner` or `/scanner help`     | help: commands, presets, allowed bands, current setting              |
 | `/scanner freq 146.52 [mode]`     | tune; must be inside `bands_mhz`. Shortcut: `/scanner 146.52 [mode]` |
-| `/scanner mode <mode>`            | `fm`, `am`, `ssb`, `usb`, `lsb` (`ssb` = LSB below 10 MHz, USB above) |
+| `/scanner mode <mode>`            | `fm`, `am`, `ssb`, `usb`, `lsb`, `cw` (`ssb` = LSB below 10 MHz, USB above; `cw` = tune to the carrier, 500 Hz filter, 700 Hz tone) |
 | `/scanner squelch -66`            | threshold in dB; `off` = always open                                 |
 | `/scanner gain 15`                | SDR gain in dB (Airspy 0..45)                                        |
 | `/scanner preset <name>`          | jump to a config preset. Shortcut: `/scanner <name>`                 |
@@ -248,7 +248,7 @@ mappings. After editing the config: `Restart-Service DiscordAudioBot`.
 | `device`          | `driver=airspy`   | SoapySDR device args (`receiver.py --probe`); add `,serial=…` to pick one of several |
 | `sample_rate`     | `3000000`         | SDR rate; Airspy Mini: 3000000 or 6000000                        |
 | `frequency_mhz`   | `146.45`          | default channel; `/scanner reset` returns here                          |
-| `mode`            | `fm`              | `fm`, `am`, `ssb`, `usb`, `lsb`                                  |
+| `mode`            | `fm`              | `fm`, `am`, `ssb`, `usb`, `lsb`, `cw`                            |
 | `squelch_db`      | `-66`             | -150..0, or `off`                                                |
 | `gain_db`         | `15`              | SDR gain                                                         |
 | `bands_mhz`       | 2 m, 1.25 m, 70 cm | `[low, high]` pairs; `/scanner freq` refuses anything outside them|
@@ -309,5 +309,5 @@ the capture → Opus packet path using a generated tone. With Python + numpy + s
 (set `PYTHON` to its path, e.g. radioconda's) it also runs the receiver end to end on a
 synthesized FM signal; otherwise that test is skipped.
 
-`npm run test:receiver` (Python only, no SDR): the receiver's DSP (FM/AM/USB/LSB demod,
+`npm run test:receiver` (Python only, no SDR): the receiver's DSP (FM/AM/USB/LSB/CW demod,
 adjacent-channel rejection, squelch, retuning, control protocol) on synthesized IQ.
