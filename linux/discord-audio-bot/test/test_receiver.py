@@ -1,6 +1,6 @@
 """Receiver DSP tests on synthesized IQ (no SDR, no SoapySDR needed).
 
-    python -m unittest test/test_receiver.py      (from windows/discord-audio-bot)
+    python3 -m unittest test/test_receiver.py     (from linux/discord-audio-bot)
 """
 import io
 import json

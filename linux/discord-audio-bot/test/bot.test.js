@@ -1,4 +1,4 @@
-// Runs on any OS with ffmpeg (uses a generated tone instead of a DirectShow device).
+// Runs on any OS with ffmpeg (uses a generated tone instead of an SDR).
 // No Discord connection: covers config validation and the capture -> Opus packet path.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import {
-  commandDefs, describe, ffmpegArgs, helpText, loadConfig, parseDb, parseDshowDevices, parseFreq, parseMode,
+  commandDefs, describe, ffmpegArgs, helpText, loadConfig, parseDb, parseFreq, parseMode,
   parseCron, parseScanner, parseSchedule, planCommand, RxProcess, scannerPlan, startSource, suggest, zonedParts,
 } from "../bot.js";
 
@@ -24,7 +24,7 @@ function writeCfg(yaml, env = "") {
 
 test("config: valid file loads, token comes from .env", () => {
   const p = writeCfg(
-    'guild_id: "111111111111111111"\nmappings:\n  - name: a\n    device: "CABLE Output"\n    channel_id: "222222222222222222"\n    token_env: T_A_OK\n',
+    'guild_id: "111111111111111111"\nmappings:\n  - name: a\n    ffmpeg_input: [x]\n    channel_id: "222222222222222222"\n    token_env: T_A_OK\n',
     "T_A_OK=abc\n",
   );
   const c = loadConfig(p);
@@ -34,19 +34,19 @@ test("config: valid file loads, token comes from .env", () => {
 });
 
 test("config: two mappings sharing one bot token are rejected", () => {
-  const m = (n, ch) => `  - name: ${n}\n    device: x\n    channel_id: "${ch}"\n    token_env: T_SHARED\n`;
+  const m = (n, ch) => `  - name: ${n}\n    ffmpeg_input: [x]\n    channel_id: "${ch}"\n    token_env: T_SHARED\n`;
   const p = writeCfg(`guild_id: "111111111111111111"\nmappings:\n${m("a", "222222222222222222")}${m("b", "333333333333333333")}`, "T_SHARED=abc\n");
   assert.throws(() => loadConfig(p), /own bot/);
 });
 
 test("config: missing token is a clear error", () => {
-  const p = writeCfg('guild_id: "111111111111111111"\nmappings:\n  - device: x\n    channel_id: "222222222222222222"\n    token_env: T_NOPE_UNSET\n');
+  const p = writeCfg('guild_id: "111111111111111111"\nmappings:\n  - ffmpeg_input: [x]\n    channel_id: "222222222222222222"\n    token_env: T_NOPE_UNSET\n');
   assert.throws(() => loadConfig(p), /T_NOPE_UNSET is empty/);
 });
 
-test("ffmpeg args: dshow device, 20 ms Opus frames, optional gain", () => {
-  const a = ffmpegArgs({ ...base, device: "CABLE Output (VB-Audio Virtual Cable)", gainDb: -3 });
-  assert.ok(a.includes("audio=CABLE Output (VB-Audio Virtual Cable)"));
+test("ffmpeg args: receiver PCM in, 20 ms Opus frames, optional gain", () => {
+  const a = ffmpegArgs({ ...base, receiver: {}, gainDb: -3 });
+  assert.equal(a[a.indexOf("-i") + 1], "pipe:0");
   assert.equal(a[a.indexOf("-frame_duration") + 1], "20");
   assert.equal(a[a.indexOf("-af") + 1], "volume=-3dB");
 });
@@ -75,21 +75,6 @@ test("source: ffmpeg failing reports exit", async () => {
   assert.match(why, /ffmpeg exited/);
 });
 
-test("list-devices: parses dshow audio names and stable IDs, skips video", () => {
-  const sample = [
-    '[dshow @ 000001] "Integrated Camera" (video)',
-    '[dshow @ 000001]   Alternative name "@device_pnp_\\\\?\\usb#vid_04f2"',
-    '[dshow @ 000001] "CABLE Output (VB-Audio Virtual Cable)" (audio)',
-    '[dshow @ 000001]   Alternative name "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{ABC}"',
-    '[dshow @ 000001] "Microphone (Realtek(R) Audio)" (audio)',
-    "dummy: Immediate exit requested",
-  ].join("\r\n");
-  assert.deepEqual(parseDshowDevices(sample), [
-    { name: "CABLE Output (VB-Audio Virtual Cable)", alt: "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{ABC}" },
-    { name: "Microphone (Realtek(R) Audio)", alt: null },
-  ]);
-});
-
 // ---------------------------------------------------------------- receiver mappings
 
 const rxYaml = (extra = "") =>
@@ -108,8 +93,8 @@ test("config: receiver default outside its bands is rejected", () => {
   assert.throws(() => loadConfig(writeCfg(rxYaml("      frequency_mhz: 162.55\n"), "T_RX=abc\n")), /not inside bands_mhz/);
 });
 
-test("config: device and receiver together are rejected", () => {
-  assert.throws(() => loadConfig(writeCfg(rxYaml().replace("    receiver:\n", "    device: x\n    receiver:\n"), "T_RX=abc\n")), /not both/);
+test("config: sound-device mappings are rejected with a pointer to receiver:", () => {
+  assert.throws(() => loadConfig(writeCfg(rxYaml().replace("    receiver:\n", "    device: x\n    receiver:\n"), "T_RX=abc\n")), /no longer supported/);
 });
 
 test("config: presets are validated (name, band, ssb resolved)", () => {
@@ -196,7 +181,7 @@ test("/scanner: help text and autocomplete", () => {
 });
 
 // End to end through receiver.py's synthesized source (needs Python with numpy + scipy).
-const PY = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
+const PY = process.env.PYTHON || "python3";
 const hasPy = spawnSync(PY, ["-c", "import numpy, scipy"]).status === 0;
 
 test("receiver: synth FM -> Opus packets in real time, retune and status over the control pipe", { skip: !hasPy && `${PY} with numpy+scipy not found (set PYTHON)` }, async () => {
@@ -258,8 +243,6 @@ test("config: frequency and mode in the YAML are parsed leniently too", () => {
 });
 
 test("config.example.yaml loads (placeholders, tokens from env)", () => {
-  process.env.BOT_CHANNEL_1 = "t1";
-  process.env.BOT_CHANNEL_2 = "t2";
   process.env.BOT_RADIO = "t3";
   const c = loadConfig(new URL("../config.example.yaml", import.meta.url).pathname);
   const r = c.mappings.find((m) => m.receiver).receiver;
