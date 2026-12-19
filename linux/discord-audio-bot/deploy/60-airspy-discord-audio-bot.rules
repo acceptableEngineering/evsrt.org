@@ -1,0 +1,3 @@
+# Airspy (1d50:60a1): readable by the plugdev group, and never USB-autosuspended
+# (a suspended SDR stops delivering samples and the receiver keeps restarting).
+SUBSYSTEM=="usb", ATTR{idVendor}=="1d50", ATTR{idProduct}=="60a1", MODE="0660", GROUP="plugdev", TEST=="power/control", ATTR{power/control}="on"

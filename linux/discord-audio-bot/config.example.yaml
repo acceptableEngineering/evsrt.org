@@ -6,36 +6,22 @@ guild_id: "123456789012345678"
 
 # Optional; any of these can also be set per mapping.
 defaults:
-  ffmpeg: ffmpeg          # or a full path, e.g. C:\ffmpeg\bin\ffmpeg.exe
-  # python: C:\Users\YOU\radioconda\python.exe   # for receiver mappings (radioconda's Python)
+  ffmpeg: ffmpeg          # or a full path
+  python: python3         # for receiver.py: needs numpy, scipy, SoapySDR (Debian packages; see README)
   bitrate_kbps: 64        # Opus bitrate (voice-channel max depends on server boost; 64 is safe)
   max_latency_ms: 400     # drop audio to stay live if more than this is queued
   gain_db: 0              # adjust level before encoding, e.g. -3 or 6
 
-# One entry per audio device -> voice channel. Each needs its OWN bot (a bot can only
-# be in one voice channel per server).
+# One entry per SDR -> voice channel. Each needs its OWN bot (a bot can only be in one voice
+# channel per server). The bot runs the SDR itself (receiver.py), and anyone typing in the
+# voice channel's text chat can retune it with /scanner (/scanner help lists what it takes).
+# Only one program can hold an SDR; see README "Receiver".
 mappings:
-  - name: scanner-1                                    # used in logs
-    device: 'CABLE Output (VB-Audio Virtual Cable)'    # from: npm run list-devices (name or @device_cm_ ID)
-    channel_id: "234567890123456789"                   # voice channel
-    token_env: BOT_CHANNEL_1                           # env var in .env holding this bot's token
-
-  - name: scanner-2
-    device: 'CABLE-A Output (VB-Audio Cable A)'
-    channel_id: "345678901234567890"
-    token_env: BOT_CHANNEL_2
-    gain_db: -3
-
-  # A receiver mapping: the bot runs the SDR itself (receiver.py) instead of capturing a
-  # sound device, and anyone typing in this voice channel's text chat can retune it with
-  # /scanner (/scanner help lists what it takes). The SDR must not be open in
-  # any other program (close SDRTrunk/SDR#). Needs radioconda; see README "Receiver mappings".
   - name: radio
     channel_id: "456789012345678901"
     token_env: BOT_RADIO
     receiver:
-      python: C:\Users\YOU\radioconda\python.exe   # full path; the service doesn't see conda's PATH
-      device: "driver=airspy"         # SoapySDR device; list them with: python receiver.py --probe
+      device: "driver=airspy"         # SoapySDR device; list them with: python3 receiver.py --probe
       sample_rate: 3000000            # Airspy Mini: 3000000 or 6000000
       frequency_mhz: 146.45           # default channel (also what /scanner reset goes back to)
       mode: fm                        # fm, am, ssb, usb, lsb, cw

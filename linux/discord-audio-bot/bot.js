@@ -1,22 +1,20 @@
 #!/usr/bin/env node
-// discord-audio-bot: stream Windows audio devices (e.g. VB-Cable outputs from an SDR program),
-// or an SDR receiver it runs itself, into Discord voice channels, one bot account per channel.
+// discord-audio-bot: run SDR receivers and stream each into a Discord voice channel, one bot
+// account per channel. Runs headless on Linux (Debian) as a systemd service; see README.
 // One-way, continuous, no UI. Receiver mappings are retuned with /scanner typed in the voice
 // channel's own text chat (/scanner freq 146.52, /scanner mode ssb, /scanner help, ...).
 //
 //   node bot.js [config.yaml]        run every mapping in the config
-//   node bot.js --list-devices       print the DirectShow audio device names ffmpeg can see
 //
 // Audio path per mapping:
-//   device:   ffmpeg (dshow capture -> 48 kHz stereo Opus, 20 ms frames, Ogg)
-//   receiver: receiver.py (SDR -> demod -> 24 kHz PCM) -> ffmpeg (-> same Opus/Ogg)
+//   receiver.py (SDR -> demod -> 24 kHz PCM) -> ffmpeg (48 kHz stereo Opus, 20 ms frames, Ogg)
 //   then: Ogg demux -> latency cap -> @discordjs/voice player -> voice connection
 //         (DAVE E2EE via @snazzah/davey, on by default)
 
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -79,8 +77,9 @@ function loadConfig(path) {
     const name = String(m.name ?? `mapping-${i + 1}`);
     const channelId = String(m.channel_id ?? "").trim();
     if (!/^\d{15,22}$/.test(channelId)) throw new Error(`${where}: channel_id must be a numeric voice channel ID (quote it)`);
-    if (m.receiver && (m.device || m.ffmpeg_input)) throw new Error(`${where}: set either device or receiver, not both`);
-    if (!m.device && !m.ffmpeg_input && !m.receiver) throw new Error(`${where}: set device (DirectShow name), receiver, or ffmpeg_input`);
+    if (m.device) throw new Error(`${where}: sound-device capture (device:) is no longer supported; use a receiver: mapping`);
+    if (m.receiver && m.ffmpeg_input) throw new Error(`${where}: set either receiver or ffmpeg_input, not both`);
+    if (!m.ffmpeg_input && !m.receiver) throw new Error(`${where}: receiver: is required`);
     if (!m.token_env) throw new Error(`${where}: token_env (name of the env var holding this bot's token) is required`);
     const token = process.env[m.token_env];
     if (!token) throw new Error(`${where}: env var ${m.token_env} is empty (put it in .env next to the config)`);
@@ -96,8 +95,7 @@ function loadConfig(path) {
       name,
       channelId,
       token,
-      device: m.device ? String(m.device) : null,
-      ffmpegInput: m.ffmpeg_input ?? null, // array of raw ffmpeg input args (testing / non-dshow sources)
+      ffmpegInput: m.ffmpeg_input ?? null, // array of raw ffmpeg input args (tests only)
       gainDb: Number(m.gain_db ?? defaults.gain_db ?? 0),
       bitrateKbps: Number(m.bitrate_kbps ?? defaults.bitrate_kbps),
       maxLatencyMs: Number(m.max_latency_ms ?? defaults.max_latency_ms),
@@ -222,7 +220,7 @@ function parseReceiver(r, where, defaults) {
     sampleRate: Number(r.sample_rate ?? 3000000),
     deemphUs: Number(r.deemphasis_us ?? 530),
     ppm: parsePpm(r.ppm ?? 0, `${where}.ppm`),
-    python: String(r.python ?? defaults.python ?? (process.platform === "win32" ? "python" : "python3")),
+    python: String(r.python ?? defaults.python ?? "python3"),
     bands: bandsN,
     presets,
     idleRevertMin: idle,
@@ -361,7 +359,7 @@ function planCommand(rcv, state, name, opts = {}) {
 const toRx = (set) => (set.freq === undefined ? set : { ...set, freq: Math.round(set.freq * 1e6) });
 const fromRx = (s) => ({ ...s, freq: s.freq / 1e6 });
 
-// Log lines skip the emoji: the Windows console/service log shows it as "??".
+// Log lines skip the emoji (plain-text logs, journald).
 const plain = (s) => describe(s).replace(/^\S+ /, "");
 
 function describe(s) {
@@ -469,16 +467,6 @@ function suggest(rcv, typed) {
   return hits.length ? hits : [opt(s.slice(0, 100))];
 }
 
-// The service runs radioconda's python.exe without "activating" it. Put its DLL folders on
-// PATH the way activation would, or SoapySDR/numpy fail with "DLL load failed".
-function condaEnv(python) {
-  if (process.platform !== "win32" || !isAbsolute(python)) return process.env;
-  const root = dirname(python);
-  const dirs = [root, "Library\\mingw-w64\\bin", "Library\\usr\\bin", "Library\\bin", "Scripts"].map((d, i) => (i ? join(root, d) : d));
-  const key = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
-  return { ...process.env, [key]: [...dirs, process.env[key] ?? ""].join(";") };
-}
-
 // Runs receiver.py and talks to it: PCM on stdout, JSON lines on stdin/stderr.
 class RxProcess {
   constructor(name, rcv, state) {
@@ -495,7 +483,7 @@ class RxProcess {
       "--ppm", String(state.ppm ?? rcv.ppm),
       ...(rcv.synth ? ["--synth", rcv.synth] : []),
     ];
-    this.proc = spawn(rcv.python, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: condaEnv(rcv.python) });
+    this.proc = spawn(rcv.python, args, { stdio: ["pipe", "pipe", "pipe"] });
     this.proc.stdin.on("error", () => {}); // receiver gone; 'close' handles it
     this.proc.on("error", (e) => log(name, `could not start receiver (${rcv.python}): ${e.message}`));
     this.proc.on("close", () => {
@@ -559,10 +547,7 @@ class RxProcess {
 function ffmpegArgs(m) {
   const input = m.ffmpegInput
     ? m.ffmpegInput.map(String)
-    : m.receiver
-    ? ["-f", "s16le", "-ar", String(RX_RATE), "-ac", "1", "-i", "pipe:0"]
-    // Small dshow buffer = low capture latency (default is ~500 ms).
-    : ["-f", "dshow", "-audio_buffer_size", "50", "-i", `audio=${m.device}`];
+    : ["-f", "s16le", "-ar", String(RX_RATE), "-ac", "1", "-i", "pipe:0"];
   const filters = m.gainDb ? ["-af", `volume=${m.gainDb}dB`] : [];
   return [
     "-hide_banner", "-loglevel", "warning", "-nostdin",
@@ -580,7 +565,7 @@ function ffmpegArgs(m) {
 // ffmpeg start-up or any stall leaves a backlog that would otherwise stay as permanent delay.
 // Packets wait in our own queue (so it can be trimmed); if more than max_latency_ms piles up,
 // the oldest are dropped down to a small jitter buffer and playback is live again.
-const JITTER_FRAMES = 3; // dshow delivers ~50 ms chunks; keep this much to ride through them
+const JITTER_FRAMES = 3; // audio arrives in chunks of a few frames; keep this much to ride through them
 // Watchdog: sources produce audio continuously (silence included). If nothing comes out for this
 // long, something hung without exiting (SDR driver, a pipe); kill it so the normal restart runs.
 const STALL_MS = 8000;
@@ -591,7 +576,7 @@ const STARTUP_GRACE_MS = 20000;
 function startSource(m, onExit, rxState = null) {
   const maxQueued = Math.max(JITTER_FRAMES + 2, Math.round(m.maxLatencyMs / FRAME_MS));
   const rx = m.receiver ? new RxProcess(m.name, m.receiver, rxState ?? m.receiver.default) : null;
-  const ff = spawn(m.ffmpeg, ffmpegArgs(m), { stdio: [rx ? "pipe" : "ignore", "pipe", "pipe"], windowsHide: true });
+  const ff = spawn(m.ffmpeg, ffmpegArgs(m), { stdio: [rx ? "pipe" : "ignore", "pipe", "pipe"] });
   if (rx) {
     ff.stdin.on("error", () => {}); // ffmpeg gone; its 'close' handles it
     rx.proc.stdout.pipe(ff.stdin);
@@ -905,7 +890,7 @@ class Bridge {
     });
     conn.subscribe(this.player);
     this.joinBackoff = 2000;
-    const what = this.m.receiver ? "receiver" : this.m.device ? `"${this.m.device}"` : "custom input";
+    const what = this.m.receiver ? "receiver" : "custom input";
     log(this.m.name, `streaming ${what} -> #${ch.name}`);
   }
 
@@ -934,47 +919,8 @@ class Bridge {
 
 // ---------------------------------------------------------------- main
 
-// Parses `ffmpeg -list_devices true -f dshow` output into [{ name, alt }] for audio devices.
-// `alt` is the device's stable ID ("@device_cm_{...}\\wave_{...}"); either works as `device:`.
-function parseDshowDevices(text) {
-  const out = [];
-  let cur = null;
-  for (const line of text.split(/\r?\n/)) {
-    const dev = line.match(/\]\s+"(.+)"\s+\((audio|video|none)[^)]*\)/);
-    if (dev) {
-      cur = dev[2] === "audio" ? { name: dev[1], alt: null } : null;
-      if (cur) out.push(cur);
-      continue;
-    }
-    const alt = line.match(/Alternative name\s+"(.+)"/);
-    if (alt && cur) cur.alt = alt[1];
-  }
-  return out;
-}
-
-function listDevices(ffmpeg = "ffmpeg") {
-  const r = spawnSync(ffmpeg, ["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"], { encoding: "utf8" });
-  if (r.error) {
-    console.error(`could not run ${ffmpeg}: ${r.error.message}`);
-    process.exit(1);
-  }
-  const devices = parseDshowDevices(r.stderr || "");
-  if (!devices.length) {
-    console.log(r.stderr || "no output (this only works on Windows)");
-    return;
-  }
-  console.log("Audio capture devices (paste either line as a mapping's device:)\n");
-  const q = (v) => `'${v.replaceAll("'", "''")}'`; // YAML single quotes: backslashes in IDs stay literal
-  for (const d of devices) {
-    console.log(`  device: ${q(d.name)}`);
-    if (d.alt) console.log(`  device: ${q(d.alt)}   # same device, stable ID`);
-    console.log("");
-  }
-}
-
 async function main() {
   const args = process.argv.slice(2);
-  if (args.includes("--list-devices")) return listDevices(process.env.FFMPEG || "ffmpeg");
   const cfgPath = resolve(args.find((a) => !a.startsWith("-")) ?? resolve(HERE, "config.yaml"));
 
   const cfg = loadConfig(cfgPath);
@@ -1000,7 +946,7 @@ async function main() {
 }
 
 export {
-  commandDefs, describe, ffmpegArgs, helpText, loadConfig, parseDb, parseDshowDevices, parseFreq, parseMode,
+  commandDefs, describe, ffmpegArgs, helpText, loadConfig, parseDb, parseFreq, parseMode,
   parseCron, parsePpm, parseScanner, parseSchedule, planCommand, RxProcess, scannerPlan, startSource, suggest, zonedParts,
 };
 
