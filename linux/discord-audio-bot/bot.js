@@ -6,6 +6,9 @@
 //
 //   node bot.js [config.yaml]        run every mapping in the config
 //
+// Optional health check (health_port in the config): GET /health -> 200 when every mapping is
+// logged in, in its voice channel and getting audio, else 503; JSON body says which part failed.
+//
 // Audio path per mapping:
 //   receiver.py (SDR -> demod -> 24 kHz PCM) -> ffmpeg (48 kHz stereo Opus, 20 ms frames, Ogg)
 //   then: Ogg demux -> latency cap -> @discordjs/voice player -> voice connection
@@ -13,6 +16,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { dirname, resolve } from "node:path";
 import { Readable } from "node:stream";
@@ -68,6 +72,12 @@ function loadConfig(path) {
     ...(cfg.defaults ?? {}),
   };
   const guildId = String(cfg.guild_id ?? "").trim();
+  let health = null;
+  if (cfg.health_port !== undefined && cfg.health_port !== null && cfg.health_port !== "") {
+    const port = Number(cfg.health_port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("health_port must be a TCP port (1-65535)");
+    health = { port, bind: String(cfg.health_bind ?? "0.0.0.0") };
+  }
   if (!/^\d{15,22}$/.test(guildId)) throw new Error("guild_id must be the server's numeric ID (quote it)");
   if (!Array.isArray(cfg.mappings) || cfg.mappings.length === 0) throw new Error("mappings: needs at least one entry");
 
@@ -103,7 +113,7 @@ function loadConfig(path) {
       receiver: m.receiver ? parseReceiver(m.receiver, `${where}.receiver`, defaults) : null,
     };
   });
-  return { guildId, mappings };
+  return { guildId, mappings, health };
 }
 
 // ---- lenient input parsing (people type these in Discord: be forgiving, be clear when not)
@@ -398,7 +408,11 @@ function parseScanner(rcv, text) {
   }
   if (verb === "help") return { help: true };
   if (verb === "status" || verb === "reset") return { name: verb, opts: {} };
-  if (!rest.length) return { error: `\`/scanner ${verb}\` needs a value. Try \`/scanner help\`.` };
+  if (!rest.length) {
+    // Usually Discord sent a dropdown suggestion ("squelch ") instead of what was typed after it.
+    const eg = { freq: "146.52", mode: "fm", squelch: "-70", gain: "15", preset: Object.keys(rcv.presets)[0] ?? "name" }[verb];
+    return { error: `Discord sent just \`${verb}\` with no value. Type the whole thing, e.g. \`/scanner ${verb} ${eg}\`, and wait for the suggestion list to show it before pressing Enter.` };
+  }
   const arg = rest.join(" ");
   if (verb === "freq") {
     // Last word(s) may be a mode: "146.45 fm", "146.450 MHz narrow fm", "7.2 lower sideband".
@@ -570,6 +584,7 @@ const JITTER_FRAMES = 3; // audio arrives in chunks of a few frames; keep this m
 // long, something hung without exiting (SDR driver, a pipe); kill it so the normal restart runs.
 const STALL_MS = 8000;
 const STARTUP_GRACE_MS = 20000;
+const HEALTH_AUDIO_MS = 10000; // /health fails once a mapping has had no audio frames for this long
 
 // Receiver mappings: `rxState` is the tuning to start receiver.py with; the returned
 // object's `rx` is the running RxProcess (for /freq etc.).
@@ -652,6 +667,7 @@ function startSource(m, onExit, rxState = null) {
     stream: out,
     rx,
     queued: () => queue.length + out.readableLength,
+    lastPacketAt: () => lastPkt,
     stop() {
       stopped = true;
       clearInterval(watchdog);
@@ -755,6 +771,7 @@ class Bridge {
       return;
     }
     if (plan.error) {
+      log(this.m.name, `/scanner ${JSON.stringify(text)} by ${i.user.tag} refused: ${plan.error}`);
       await i.reply({ content: `⚠️ ${plan.error}`, flags: MessageFlags.Ephemeral });
       return;
     }
@@ -904,6 +921,21 @@ class Bridge {
     this.joinBackoff = Math.min(this.joinBackoff * 2, 60_000);
   }
 
+  // ---- health: what GET /health reports for this mapping
+  health(now = Date.now()) {
+    const last = this.source?.lastPacketAt() ?? 0;
+    const audioAgeS = last ? Math.round((now - last) / 100) / 10 : null;
+    const checks = {
+      discord: this.client.isReady(),
+      voice: this.connection?.state.status === VoiceConnectionStatus.Ready,
+      audio: last > 0 && now - last < HEALTH_AUDIO_MS,
+    };
+    if (this.m.receiver) checks.receiver = Boolean(this.source?.rx?.ready);
+    const out = { name: this.m.name, ok: Object.values(checks).every(Boolean), ...checks, audio_age_s: audioAgeS };
+    if (this.rxState) out.tuned = plain(this.rxState);
+    return out;
+  }
+
   async stop() {
     this.stopping = true;
     clearTimeout(this.restartTimer);
@@ -915,6 +947,72 @@ class Bridge {
     this.connection?.destroy();
     await this.client.destroy();
   }
+}
+
+// ---------------------------------------------------------------- health check
+
+// For an uptime monitor: GET /health -> 200 if every mapping is healthy, else 503. JSON body.
+function healthReport(bridges, now = Date.now()) {
+  const mappings = bridges.map((b) => b.health(now));
+  return { ok: mappings.every((m) => m.ok), uptime_s: Math.round(process.uptime()), mappings };
+}
+
+function startHealthServer({ port, bind }, bridges) {
+  const server = createServer((req, res) => {
+    const path = (req.url ?? "").split("?")[0];
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, { Allow: "GET, HEAD" }).end();
+      return;
+    }
+    if (path !== "/health") {
+      res.writeHead(404, { "Content-Type": "text/plain" }).end("not found; try /health\n");
+      return;
+    }
+    const r = healthReport(bridges);
+    res.writeHead(r.ok ? 200 : 503, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    res.end(req.method === "HEAD" ? undefined : `${JSON.stringify(r)}\n`);
+  });
+  server.on("error", (e) => log("health", `health server: ${e.message}`));
+  server.listen(port, bind, () => log("health", `GET http://${bind}:${port}/health`));
+  return server;
+}
+
+// ---------------------------------------------------------------- systemd (Type=notify)
+
+// Under systemd (NOTIFY_SOCKET set): READY=1 once everything is healthy, a live STATUS= line
+// for `systemctl status`, and WATCHDOG=1 only while healthy, so a bot that is alive but stuck
+// (out of voice, no audio) for WatchdogSec is restarted. Uses systemd-notify (NotifyAccess=all).
+function systemdStatus(report) {
+  const parts = report.mappings.map((m) => {
+    if (m.ok) return `${m.name}: ${m.tuned ?? "streaming"}`;
+    const down = ["discord", "voice", "receiver", "audio"].filter((k) => k in m && !m[k]);
+    return `${m.name}: ${down.join(", ")} down`;
+  });
+  return `${report.ok ? "" : "DEGRADED: "}${parts.join(" | ")}`;
+}
+
+function startSystemdNotify(bridges, everyMs = 10_000) {
+  if (!process.env.NOTIFY_SOCKET) return null;
+  const send = (...a) => {
+    const p = spawn("systemd-notify", a, { stdio: "ignore" });
+    p.on("error", (e) => log("systemd", `systemd-notify: ${e.message}`));
+  };
+  let ready = false;
+  let lastOk = null;
+  const tick = () => {
+    const r = healthReport(bridges);
+    const status = `STATUS=${systemdStatus(r)}`;
+    if (r.ok && !ready) {
+      ready = true;
+      send("--ready", status);
+    } else if (r.ok) send("WATCHDOG=1", status);
+    else send(status);
+    if (lastOk !== null && r.ok !== lastOk) log("health", r.ok ? "healthy again" : systemdStatus(r));
+    lastOk = r.ok;
+  };
+  const t = setInterval(tick, everyMs);
+  setTimeout(tick, 2000);
+  return { stop: () => clearInterval(t), stopping: () => send("STOPPING=1", "STATUS=leaving voice channels") };
 }
 
 // ---------------------------------------------------------------- main
@@ -932,9 +1030,13 @@ async function main() {
     if (exiting) return;
     exiting = true;
     log("main", `${sig}: leaving voice channels`);
+    sd?.stop();
+    sd?.stopping();
     await Promise.allSettled(bridges.map((b) => b.stop()));
     process.exit(0);
   };
+  if (cfg.health) startHealthServer(cfg.health, bridges);
+  const sd = startSystemdNotify(bridges);
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
 
@@ -946,7 +1048,7 @@ async function main() {
 }
 
 export {
-  commandDefs, describe, ffmpegArgs, helpText, loadConfig, parseDb, parseFreq, parseMode,
+  commandDefs, describe, ffmpegArgs, healthReport, systemdStatus, helpText, loadConfig, parseDb, parseFreq, parseMode,
   parseCron, parsePpm, parseScanner, parseSchedule, planCommand, RxProcess, scannerPlan, startSource, suggest, zonedParts,
 };
 

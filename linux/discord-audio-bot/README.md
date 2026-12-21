@@ -186,6 +186,21 @@ whole service goes back to the config's default.
   sends commands there instead of to the bot. Users need **Use Application Commands** in the
   channel (on by default). The log says `slash commands registered` at start.
 
+### Health and monitoring
+
+- **systemd**: the service only counts as started once every mapping is logged in, in its voice
+  channel and getting audio. `systemctl status discord-audio-bot` shows a live status line
+  (`radio: 146.450 MHz FM`, or `DEGRADED: radio: voice down`). The bot pings systemd's
+  watchdog only while healthy: alive but stuck for 3 minutes (`WatchdogSec`) gets it restarted
+  like a crash. Logs go to the journal, which rotates them.
+- **HTTP**: with `health_port` set (example: 8089), `GET /health` returns 200 or 503 with JSON:
+  ```
+  {"ok":true,"uptime_s":812,"mappings":[{"name":"radio","ok":true,"discord":true,"voice":true,
+   "audio":true,"receiver":true,"audio_age_s":0,"tuned":"146.450 MHz FM · squelch -66 dB · gain 15 dB"}]}
+  ```
+  For Uptime Kuma, an HTTP monitor on `http://<box>:8089/health` (any 2xx = up) is enough; a
+  keyword monitor on `"ok":true` works too.
+
 ## Config
 
 See `config.example.yaml`. Per mapping:
@@ -264,6 +279,9 @@ machine; neither file is in git.
   `top` for something else eating CPU, and use a USB 2/3 port directly (not a hub).
 - **Service keeps restarting**: `journalctl -u discord-audio-bot -n 100` shows why; a bad
   token or config error is fatal on purpose so it gets noticed.
+- **`/scanner` says Discord sent just `squelch` (no value)**: Discord submitted a dropdown
+  suggestion instead of what was typed. Type the whole command and wait for the list to show
+  it before pressing Enter. Refused commands are logged with the exact text Discord sent.
 - **Silence on a busy channel**: squelch too high; compare `/scanner status`'s signal level to
   the squelch, or `/scanner squelch off` to hear the raw channel.
 

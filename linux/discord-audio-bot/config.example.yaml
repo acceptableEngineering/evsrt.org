@@ -4,6 +4,11 @@
 
 guild_id: "123456789012345678"
 
+# Optional health check for an uptime monitor (Uptime Kuma etc.): GET http://<box>:<port>/health
+# -> 200 when every mapping is logged in, in its voice channel and getting audio, else 503 (JSON
+# says which part). health_bind defaults to all interfaces; "127.0.0.1" keeps it local.
+health_port: 8089
+
 # Optional; any of these can also be set per mapping.
 defaults:
   ffmpeg: ffmpeg          # or a full path

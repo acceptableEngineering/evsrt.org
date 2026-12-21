@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import {
-  commandDefs, describe, ffmpegArgs, helpText, loadConfig, parseDb, parseFreq, parseMode,
+  commandDefs, describe, ffmpegArgs, healthReport, systemdStatus, helpText, loadConfig, parseDb, parseFreq, parseMode,
   parseCron, parseScanner, parseSchedule, planCommand, RxProcess, scannerPlan, startSource, suggest, zonedParts,
 } from "../bot.js";
 
@@ -37,6 +37,31 @@ test("config: two mappings sharing one bot token are rejected", () => {
   const m = (n, ch) => `  - name: ${n}\n    ffmpeg_input: [x]\n    channel_id: "${ch}"\n    token_env: T_SHARED\n`;
   const p = writeCfg(`guild_id: "111111111111111111"\nmappings:\n${m("a", "222222222222222222")}${m("b", "333333333333333333")}`, "T_SHARED=abc\n");
   assert.throws(() => loadConfig(p), /own bot/);
+});
+
+test("config: health_port is optional and validated", () => {
+  const y = (extra) => `guild_id: "111111111111111111"\n${extra}mappings:\n  - name: a\n    ffmpeg_input: [x]\n    channel_id: "222222222222222222"\n    token_env: T_H\n`;
+  assert.equal(loadConfig(writeCfg(y(""), "T_H=abc\n")).health, null);
+  assert.deepEqual(loadConfig(writeCfg(y("health_port: 8089\n"), "T_H=abc\n")).health, { port: 8089, bind: "0.0.0.0" });
+  assert.deepEqual(loadConfig(writeCfg(y('health_port: 8089\nhealth_bind: "127.0.0.1"\n'), "T_H=abc\n")).health, { port: 8089, bind: "127.0.0.1" });
+  assert.throws(() => loadConfig(writeCfg(y("health_port: 99999\n"), "T_H=abc\n")), /health_port/);
+});
+
+test("health: ok only when every mapping is healthy", () => {
+  const b = (h) => ({ health: () => h });
+  const good = { name: "a", ok: true, discord: true, voice: true, audio: true, receiver: true, audio_age_s: 0 };
+  const bad = { ...good, name: "b", ok: false, voice: false };
+  assert.equal(healthReport([b(good)]).ok, true);
+  const r = healthReport([b(good), b(bad)]);
+  assert.equal(r.ok, false);
+  assert.deepEqual(r.mappings.map((m) => m.name), ["a", "b"]);
+});
+
+test("systemd STATUS line: what's streaming, or which part is down", () => {
+  const good = { name: "radio", ok: true, discord: true, voice: true, receiver: true, audio: true, tuned: "146.450 MHz FM" };
+  assert.equal(systemdStatus({ ok: true, mappings: [good] }), "radio: 146.450 MHz FM");
+  const bad = { ...good, ok: false, voice: false, audio: false };
+  assert.equal(systemdStatus({ ok: false, mappings: [bad] }), "DEGRADED: radio: voice, audio down");
 });
 
 test("config: missing token is a clear error", () => {
@@ -154,7 +179,8 @@ test("/scanner: one command, bare = help, text parsed into commands", () => {
     ["reset", { set: r.default }],
   ];
   for (const [text, want] of cases) assert.deepEqual(scannerPlan(r, st, text), want, text);
-  assert.match(scannerPlan(r, st, "freq").error, /needs a value/);
+  assert.match(scannerPlan(r, st, "freq").error, /just `freq` with no value.*\/scanner freq 146\.52/);
+  assert.match(scannerPlan(r, st, "squelch ").error, /\/scanner squelch -70/);
   assert.match(scannerPlan(r, st, "tune to 2m").error, /couldn't read/);
   assert.match(scannerPlan(r, st, "banana").error, /isn't a scanner command/);
   assert.match(scannerPlan(r, st, "162.55").error, /outside the allowed bands/);

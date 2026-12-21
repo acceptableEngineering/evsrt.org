@@ -8,7 +8,13 @@ After=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# notify: "started" only once logged in, in the voice channel and getting audio; the bot sends
+# a live STATUS= line (systemctl status) and pings the watchdog only while healthy, so a bot
+# stuck out of voice or without audio for WatchdogSec is restarted like a crash.
+Type=notify
+NotifyAccess=all
+TimeoutStartSec=120
+WatchdogSec=180
 User=discord-audio-bot
 Group=discord-audio-bot
 SupplementaryGroups=plugdev
