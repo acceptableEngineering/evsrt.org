@@ -1,22 +1,24 @@
 #!/usr/bin/env node
-// discord-audio-bot: stream Windows audio devices (e.g. VB-Cable outputs from an SDR program),
-// or an SDR receiver it runs itself, into Discord voice channels, one bot account per channel.
+// discord-audio-bot: run SDR receivers and stream each into a Discord voice channel, one bot
+// account per channel. Runs headless on Linux (Debian) as a systemd service; see README.
 // One-way, continuous, no UI. Receiver mappings are retuned with /scanner typed in the voice
 // channel's own text chat (/scanner freq 146.52, /scanner mode ssb, /scanner help, ...).
 //
 //   node bot.js [config.yaml]        run every mapping in the config
-//   node bot.js --list-devices       print the DirectShow audio device names ffmpeg can see
+//
+// Optional health check (health_port in the config): GET /health -> 200 when every mapping is
+// logged in, in its voice channel and getting audio, else 503; JSON body says which part failed.
 //
 // Audio path per mapping:
-//   device:   ffmpeg (dshow capture -> 48 kHz stereo Opus, 20 ms frames, Ogg)
-//   receiver: receiver.py (SDR -> demod -> 24 kHz PCM) -> ffmpeg (-> same Opus/Ogg)
+//   receiver.py (SDR -> demod -> 24 kHz PCM) -> ffmpeg (48 kHz stereo Opus, 20 ms frames, Ogg)
 //   then: Ogg demux -> latency cap -> @discordjs/voice player -> voice connection
 //         (DAVE E2EE via @snazzah/davey, on by default)
 
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { createInterface } from "node:readline";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -70,6 +72,12 @@ function loadConfig(path) {
     ...(cfg.defaults ?? {}),
   };
   const guildId = String(cfg.guild_id ?? "").trim();
+  let health = null;
+  if (cfg.health_port !== undefined && cfg.health_port !== null && cfg.health_port !== "") {
+    const port = Number(cfg.health_port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("health_port must be a TCP port (1-65535)");
+    health = { port, bind: String(cfg.health_bind ?? "0.0.0.0") };
+  }
   if (!/^\d{15,22}$/.test(guildId)) throw new Error("guild_id must be the server's numeric ID (quote it)");
   if (!Array.isArray(cfg.mappings) || cfg.mappings.length === 0) throw new Error("mappings: needs at least one entry");
 
@@ -79,8 +87,9 @@ function loadConfig(path) {
     const name = String(m.name ?? `mapping-${i + 1}`);
     const channelId = String(m.channel_id ?? "").trim();
     if (!/^\d{15,22}$/.test(channelId)) throw new Error(`${where}: channel_id must be a numeric voice channel ID (quote it)`);
-    if (m.receiver && (m.device || m.ffmpeg_input)) throw new Error(`${where}: set either device or receiver, not both`);
-    if (!m.device && !m.ffmpeg_input && !m.receiver) throw new Error(`${where}: set device (DirectShow name), receiver, or ffmpeg_input`);
+    if (m.device) throw new Error(`${where}: sound-device capture (device:) is no longer supported; use a receiver: mapping`);
+    if (m.receiver && m.ffmpeg_input) throw new Error(`${where}: set either receiver or ffmpeg_input, not both`);
+    if (!m.ffmpeg_input && !m.receiver) throw new Error(`${where}: receiver: is required`);
     if (!m.token_env) throw new Error(`${where}: token_env (name of the env var holding this bot's token) is required`);
     const token = process.env[m.token_env];
     if (!token) throw new Error(`${where}: env var ${m.token_env} is empty (put it in .env next to the config)`);
@@ -96,8 +105,7 @@ function loadConfig(path) {
       name,
       channelId,
       token,
-      device: m.device ? String(m.device) : null,
-      ffmpegInput: m.ffmpeg_input ?? null, // array of raw ffmpeg input args (testing / non-dshow sources)
+      ffmpegInput: m.ffmpeg_input ?? null, // array of raw ffmpeg input args (tests only)
       gainDb: Number(m.gain_db ?? defaults.gain_db ?? 0),
       bitrateKbps: Number(m.bitrate_kbps ?? defaults.bitrate_kbps),
       maxLatencyMs: Number(m.max_latency_ms ?? defaults.max_latency_ms),
@@ -105,7 +113,7 @@ function loadConfig(path) {
       receiver: m.receiver ? parseReceiver(m.receiver, `${where}.receiver`, defaults) : null,
     };
   });
-  return { guildId, mappings };
+  return { guildId, mappings, health };
 }
 
 // ---- lenient input parsing (people type these in Discord: be forgiving, be clear when not)
@@ -222,7 +230,7 @@ function parseReceiver(r, where, defaults) {
     sampleRate: Number(r.sample_rate ?? 3000000),
     deemphUs: Number(r.deemphasis_us ?? 530),
     ppm: parsePpm(r.ppm ?? 0, `${where}.ppm`),
-    python: String(r.python ?? defaults.python ?? (process.platform === "win32" ? "python" : "python3")),
+    python: String(r.python ?? defaults.python ?? "python3"),
     bands: bandsN,
     presets,
     idleRevertMin: idle,
@@ -361,7 +369,7 @@ function planCommand(rcv, state, name, opts = {}) {
 const toRx = (set) => (set.freq === undefined ? set : { ...set, freq: Math.round(set.freq * 1e6) });
 const fromRx = (s) => ({ ...s, freq: s.freq / 1e6 });
 
-// Log lines skip the emoji: the Windows console/service log shows it as "??".
+// Log lines skip the emoji (plain-text logs, journald).
 const plain = (s) => describe(s).replace(/^\S+ /, "");
 
 function describe(s) {
@@ -400,7 +408,11 @@ function parseScanner(rcv, text) {
   }
   if (verb === "help") return { help: true };
   if (verb === "status" || verb === "reset") return { name: verb, opts: {} };
-  if (!rest.length) return { error: `\`/scanner ${verb}\` needs a value. Try \`/scanner help\`.` };
+  if (!rest.length) {
+    // Usually Discord sent a dropdown suggestion ("squelch ") instead of what was typed after it.
+    const eg = { freq: "146.52", mode: "fm", squelch: "-70", gain: "15", preset: Object.keys(rcv.presets)[0] ?? "name" }[verb];
+    return { error: `Discord sent just \`${verb}\` with no value. Type the whole thing, e.g. \`/scanner ${verb} ${eg}\`, and wait for the suggestion list to show it before pressing Enter.` };
+  }
   const arg = rest.join(" ");
   if (verb === "freq") {
     // Last word(s) may be a mode: "146.45 fm", "146.450 MHz narrow fm", "7.2 lower sideband".
@@ -469,16 +481,6 @@ function suggest(rcv, typed) {
   return hits.length ? hits : [opt(s.slice(0, 100))];
 }
 
-// The service runs radioconda's python.exe without "activating" it. Put its DLL folders on
-// PATH the way activation would, or SoapySDR/numpy fail with "DLL load failed".
-function condaEnv(python) {
-  if (process.platform !== "win32" || !isAbsolute(python)) return process.env;
-  const root = dirname(python);
-  const dirs = [root, "Library\\mingw-w64\\bin", "Library\\usr\\bin", "Library\\bin", "Scripts"].map((d, i) => (i ? join(root, d) : d));
-  const key = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
-  return { ...process.env, [key]: [...dirs, process.env[key] ?? ""].join(";") };
-}
-
 // Runs receiver.py and talks to it: PCM on stdout, JSON lines on stdin/stderr.
 class RxProcess {
   constructor(name, rcv, state) {
@@ -495,7 +497,7 @@ class RxProcess {
       "--ppm", String(state.ppm ?? rcv.ppm),
       ...(rcv.synth ? ["--synth", rcv.synth] : []),
     ];
-    this.proc = spawn(rcv.python, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: condaEnv(rcv.python) });
+    this.proc = spawn(rcv.python, args, { stdio: ["pipe", "pipe", "pipe"] });
     this.proc.stdin.on("error", () => {}); // receiver gone; 'close' handles it
     this.proc.on("error", (e) => log(name, `could not start receiver (${rcv.python}): ${e.message}`));
     this.proc.on("close", () => {
@@ -559,10 +561,7 @@ class RxProcess {
 function ffmpegArgs(m) {
   const input = m.ffmpegInput
     ? m.ffmpegInput.map(String)
-    : m.receiver
-    ? ["-f", "s16le", "-ar", String(RX_RATE), "-ac", "1", "-i", "pipe:0"]
-    // Small dshow buffer = low capture latency (default is ~500 ms).
-    : ["-f", "dshow", "-audio_buffer_size", "50", "-i", `audio=${m.device}`];
+    : ["-f", "s16le", "-ar", String(RX_RATE), "-ac", "1", "-i", "pipe:0"];
   const filters = m.gainDb ? ["-af", `volume=${m.gainDb}dB`] : [];
   return [
     "-hide_banner", "-loglevel", "warning", "-nostdin",
@@ -580,18 +579,19 @@ function ffmpegArgs(m) {
 // ffmpeg start-up or any stall leaves a backlog that would otherwise stay as permanent delay.
 // Packets wait in our own queue (so it can be trimmed); if more than max_latency_ms piles up,
 // the oldest are dropped down to a small jitter buffer and playback is live again.
-const JITTER_FRAMES = 3; // dshow delivers ~50 ms chunks; keep this much to ride through them
+const JITTER_FRAMES = 3; // audio arrives in chunks of a few frames; keep this much to ride through them
 // Watchdog: sources produce audio continuously (silence included). If nothing comes out for this
 // long, something hung without exiting (SDR driver, a pipe); kill it so the normal restart runs.
 const STALL_MS = 8000;
 const STARTUP_GRACE_MS = 20000;
+const HEALTH_AUDIO_MS = 10000; // /health fails once a mapping has had no audio frames for this long
 
 // Receiver mappings: `rxState` is the tuning to start receiver.py with; the returned
 // object's `rx` is the running RxProcess (for /freq etc.).
 function startSource(m, onExit, rxState = null) {
   const maxQueued = Math.max(JITTER_FRAMES + 2, Math.round(m.maxLatencyMs / FRAME_MS));
   const rx = m.receiver ? new RxProcess(m.name, m.receiver, rxState ?? m.receiver.default) : null;
-  const ff = spawn(m.ffmpeg, ffmpegArgs(m), { stdio: [rx ? "pipe" : "ignore", "pipe", "pipe"], windowsHide: true });
+  const ff = spawn(m.ffmpeg, ffmpegArgs(m), { stdio: [rx ? "pipe" : "ignore", "pipe", "pipe"] });
   if (rx) {
     ff.stdin.on("error", () => {}); // ffmpeg gone; its 'close' handles it
     rx.proc.stdout.pipe(ff.stdin);
@@ -667,6 +667,7 @@ function startSource(m, onExit, rxState = null) {
     stream: out,
     rx,
     queued: () => queue.length + out.readableLength,
+    lastPacketAt: () => lastPkt,
     stop() {
       stopped = true;
       clearInterval(watchdog);
@@ -678,6 +679,13 @@ function startSource(m, onExit, rxState = null) {
 }
 
 // ---------------------------------------------------------------- one bot per mapping
+
+const NET_ERRORS = new Set(["EAI_AGAIN", "ENOTFOUND", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"]);
+// Network trouble (retry) vs. everything else (fatal). Looks through fetch's error.cause chain.
+function isNetworkError(e) {
+  for (let x = e, i = 0; x && i < 5; x = x.cause, i++) if (NET_ERRORS.has(x.code)) return true;
+  return false;
+}
 
 class Bridge {
   constructor(m, guildId) {
@@ -716,7 +724,18 @@ class Bridge {
     if (this.m.receiver) {
       this.client.on(Events.InteractionCreate, (i) => this.onInteraction(i).catch((e) => log(this.m.name, `command error: ${e.message}`)));
     }
-    await this.client.login(this.m.token);
+    // At boot the network (DNS) can lag network-online.target: retry those here instead of
+    // exiting. Anything else (bad token, disallowed intents) still exits so it gets noticed.
+    for (let wait = 2000; ; wait = Math.min(wait * 2, 30_000)) {
+      try {
+        await this.client.login(this.m.token);
+        return;
+      } catch (e) {
+        if (!isNetworkError(e)) throw e;
+        log(this.m.name, `can't reach Discord (${e.code ?? e.message}); retrying login in ${wait / 1000}s`);
+        await sleep(wait);
+      }
+    }
   }
 
   // ---- audio
@@ -770,6 +789,7 @@ class Bridge {
       return;
     }
     if (plan.error) {
+      log(this.m.name, `/scanner ${JSON.stringify(text)} by ${i.user.tag} refused: ${plan.error}`);
       await i.reply({ content: `⚠️ ${plan.error}`, flags: MessageFlags.Ephemeral });
       return;
     }
@@ -905,7 +925,7 @@ class Bridge {
     });
     conn.subscribe(this.player);
     this.joinBackoff = 2000;
-    const what = this.m.receiver ? "receiver" : this.m.device ? `"${this.m.device}"` : "custom input";
+    const what = this.m.receiver ? "receiver" : "custom input";
     log(this.m.name, `streaming ${what} -> #${ch.name}`);
   }
 
@@ -917,6 +937,21 @@ class Bridge {
       this.join().catch((e) => this.rejoinLater(e.message));
     }, this.joinBackoff);
     this.joinBackoff = Math.min(this.joinBackoff * 2, 60_000);
+  }
+
+  // ---- health: what GET /health reports for this mapping
+  health(now = Date.now()) {
+    const last = this.source?.lastPacketAt() ?? 0;
+    const audioAgeS = last ? Math.round((now - last) / 100) / 10 : null;
+    const checks = {
+      discord: this.client.isReady(),
+      voice: this.connection?.state.status === VoiceConnectionStatus.Ready,
+      audio: last > 0 && now - last < HEALTH_AUDIO_MS,
+    };
+    if (this.m.receiver) checks.receiver = Boolean(this.source?.rx?.ready);
+    const out = { name: this.m.name, ok: Object.values(checks).every(Boolean), ...checks, audio_age_s: audioAgeS };
+    if (this.rxState) out.tuned = plain(this.rxState);
+    return out;
   }
 
   async stop() {
@@ -932,49 +967,80 @@ class Bridge {
   }
 }
 
-// ---------------------------------------------------------------- main
+// ---------------------------------------------------------------- health check
 
-// Parses `ffmpeg -list_devices true -f dshow` output into [{ name, alt }] for audio devices.
-// `alt` is the device's stable ID ("@device_cm_{...}\\wave_{...}"); either works as `device:`.
-function parseDshowDevices(text) {
-  const out = [];
-  let cur = null;
-  for (const line of text.split(/\r?\n/)) {
-    const dev = line.match(/\]\s+"(.+)"\s+\((audio|video|none)[^)]*\)/);
-    if (dev) {
-      cur = dev[2] === "audio" ? { name: dev[1], alt: null } : null;
-      if (cur) out.push(cur);
-      continue;
+// For an uptime monitor: GET /health -> 200 if every mapping is healthy, else 503. JSON body.
+function healthReport(bridges, now = Date.now()) {
+  const mappings = bridges.map((b) => b.health(now));
+  return { ok: mappings.every((m) => m.ok), uptime_s: Math.round(process.uptime()), mappings };
+}
+
+function startHealthServer({ port, bind }, bridges) {
+  const server = createServer((req, res) => {
+    const path = (req.url ?? "").split("?")[0];
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, { Allow: "GET, HEAD" }).end();
+      return;
     }
-    const alt = line.match(/Alternative name\s+"(.+)"/);
-    if (alt && cur) cur.alt = alt[1];
-  }
-  return out;
+    if (path !== "/health") {
+      res.writeHead(404, { "Content-Type": "text/plain" }).end("not found; try /health\n");
+      return;
+    }
+    const r = healthReport(bridges);
+    res.writeHead(r.ok ? 200 : 503, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    res.end(req.method === "HEAD" ? undefined : `${JSON.stringify(r)}\n`);
+  });
+  server.on("error", (e) => log("health", `health server: ${e.message}`));
+  server.listen(port, bind, () => log("health", `GET http://${bind}:${port}/health`));
+  return server;
 }
 
-function listDevices(ffmpeg = "ffmpeg") {
-  const r = spawnSync(ffmpeg, ["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"], { encoding: "utf8" });
-  if (r.error) {
-    console.error(`could not run ${ffmpeg}: ${r.error.message}`);
-    process.exit(1);
-  }
-  const devices = parseDshowDevices(r.stderr || "");
-  if (!devices.length) {
-    console.log(r.stderr || "no output (this only works on Windows)");
-    return;
-  }
-  console.log("Audio capture devices (paste either line as a mapping's device:)\n");
-  const q = (v) => `'${v.replaceAll("'", "''")}'`; // YAML single quotes: backslashes in IDs stay literal
-  for (const d of devices) {
-    console.log(`  device: ${q(d.name)}`);
-    if (d.alt) console.log(`  device: ${q(d.alt)}   # same device, stable ID`);
-    console.log("");
-  }
+// ---------------------------------------------------------------- systemd (Type=notify)
+
+// Under systemd (NOTIFY_SOCKET set): READY=1 once everything is healthy, a live STATUS= line
+// for `systemctl status`, and WATCHDOG=1 only while healthy, so a bot that is alive but stuck
+// (out of voice, no audio) for WatchdogSec is restarted. Uses systemd-notify (NotifyAccess=all).
+function systemdStatus(report) {
+  const parts = report.mappings.map((m) => {
+    if (m.ok) return `${m.name}: ${m.tuned ?? "streaming"}`;
+    const down = ["discord", "voice", "receiver", "audio"].filter((k) => k in m && !m[k]);
+    return `${m.name}: ${down.join(", ")} down`;
+  });
+  return `${report.ok ? "" : "DEGRADED: "}${parts.join(" | ")}`;
 }
+
+function startSystemdNotify(bridges, everyMs = 10_000) {
+  if (!process.env.NOTIFY_SOCKET) return null;
+  const send = (...a) => {
+    const p = spawn("systemd-notify", a, { stdio: "ignore" });
+    p.on("error", (e) => log("systemd", `systemd-notify: ${e.message}`));
+  };
+  let ready = false;
+  let lastOk = null;
+  let everOk = false;
+  const tick = () => {
+    const r = healthReport(bridges);
+    const status = `STATUS=${systemdStatus(r)}`;
+    if (r.ok && !ready) {
+      ready = true;
+      send("--ready", status);
+    } else if (r.ok) send("WATCHDOG=1", status);
+    else send(status);
+    // Log transitions only; not-yet-healthy during start-up isn't news.
+    if (r.ok && lastOk !== true) log("health", everOk ? "healthy again" : "healthy");
+    if (!r.ok && lastOk === true) log("health", systemdStatus(r));
+    if (r.ok) everOk = true;
+    lastOk = r.ok;
+  };
+  const t = setInterval(tick, everyMs);
+  setTimeout(tick, 2000);
+  return { stop: () => clearInterval(t), stopping: () => send("STOPPING=1", "STATUS=leaving voice channels") };
+}
+
+// ---------------------------------------------------------------- main
 
 async function main() {
   const args = process.argv.slice(2);
-  if (args.includes("--list-devices")) return listDevices(process.env.FFMPEG || "ffmpeg");
   const cfgPath = resolve(args.find((a) => !a.startsWith("-")) ?? resolve(HERE, "config.yaml"));
 
   const cfg = loadConfig(cfgPath);
@@ -986,9 +1052,13 @@ async function main() {
     if (exiting) return;
     exiting = true;
     log("main", `${sig}: leaving voice channels`);
+    sd?.stop();
+    sd?.stopping();
     await Promise.allSettled(bridges.map((b) => b.stop()));
     process.exit(0);
   };
+  if (cfg.health) startHealthServer(cfg.health, bridges);
+  const sd = startSystemdNotify(bridges);
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
 
@@ -1000,7 +1070,7 @@ async function main() {
 }
 
 export {
-  commandDefs, describe, ffmpegArgs, helpText, loadConfig, parseDb, parseDshowDevices, parseFreq, parseMode,
+  commandDefs, describe, ffmpegArgs, healthReport, isNetworkError, systemdStatus, helpText, loadConfig, parseDb, parseFreq, parseMode,
   parseCron, parsePpm, parseScanner, parseSchedule, planCommand, RxProcess, scannerPlan, startSource, suggest, zonedParts,
 };
 

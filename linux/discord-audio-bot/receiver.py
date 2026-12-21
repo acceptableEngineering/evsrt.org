@@ -2,7 +2,7 @@
 """receiver.py: headless analog receiver for discord-audio-bot.
 
 Opens an SDR through SoapySDR (Airspy Mini by default), demodulates one channel
-(FM / AM / USB / LSB) with a power squelch, and writes the audio to stdout as raw
+(FM / AM / USB / LSB / CW) with a power squelch, and writes the audio to stdout as raw
 16-bit little-endian mono PCM at 24 kHz. bot.js starts it, pipes the audio into
 the same Opus encoder the device mappings use, and retunes it live.
 
@@ -16,11 +16,12 @@ Replies and events go to stderr, one per line, prefixed with "@@ ":
 Any other stderr line is a log message. stdin closing means the bot is gone:
 the receiver exits so it never holds the SDR as an orphan.
 
-    python receiver.py --probe                      list SDRs SoapySDR can see
-    python receiver.py --freq 146.45 --mode fm      run (see --help)
+    python3 receiver.py --probe                     list SDRs SoapySDR can see
+    python3 receiver.py --freq 146.45 --mode fm     run (see --help)
 
-Needs numpy, scipy and the SoapySDR Python bindings with the Airspy module;
-radioconda ships all of them. Tests: python -m unittest test/test_receiver.py
+Needs numpy, scipy and the SoapySDR Python bindings with the Airspy module. On Debian:
+apt install python3-numpy python3-scipy python3-soapysdr soapysdr-module-airspy
+Tests: python3 -m unittest test/test_receiver.py
 (no SDR needed; they use synthesized IQ).
 """
 import argparse
@@ -245,7 +246,7 @@ class Channel:
 
 class SoapySource:
     def __init__(self, args, fs, gain):
-        import SoapySDR  # radioconda; imported here so --help and tests work without it
+        import SoapySDR  # python3-soapysdr; imported here so --help and tests work without it
         from SoapySDR import SOAPY_SDR_CF32, SOAPY_SDR_RX
         self.S, self.RX = SoapySDR, SOAPY_SDR_RX
         self.dev = SoapySDR.Device(args)
@@ -258,7 +259,7 @@ class SoapySource:
         r = self.dev.getGainRange(SOAPY_SDR_RX, 0)
         self.gain_range = (r.minimum(), r.maximum())
         self.set_gain(gain)
-        # More driver-side buffering than the default so a brief stall (Windows scheduling, GC)
+        # More driver-side buffering than the default so a brief stall (scheduling, GC)
         # doesn't drop samples. Unknown keys are ignored by other drivers.
         try:
             self.stream = self.dev.setupStream(SOAPY_SDR_RX, SOAPY_SDR_CF32, [0], {"buffers": "64"})
@@ -469,7 +470,7 @@ def probe():
         args = dict(d)
         print("device:", ",".join(f"{k}={v}" for k, v in args.items()))
         try:
-            dev = SoapySDR.Device(args)
+            dev = SoapySDR.Device(d)  # the Kwargs itself: Debian's binding rejects a plain dict ("make() no match")
             rates = ", ".join(f"{r:g}" for r in dev.listSampleRates(SOAPY_SDR_RX, 0))
             g = dev.getGainRange(SOAPY_SDR_RX, 0)
             print(f"  sample rates: {rates}")

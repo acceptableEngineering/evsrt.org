@@ -1,19 +1,19 @@
 # discord-audio-bot
 
-Streams audio into Discord voice channels, continuously, one way. One Discord server, any
-number of mappings, all from one YAML config. No UI. Each mapping's source is either:
+Runs SDR receivers and streams each one into a Discord voice channel, continuously, one way.
+One Discord server, any number of receiver → channel mappings, all from one YAML config.
+Headless: Debian 13 (trixie) under systemd, no desktop, no UI.
 
-- a **Windows audio device** (e.g. a VB-Cable output fed by an SDR program), or
-- a **receiver** the bot runs itself: an SDR (Airspy Mini) demodulated by `receiver.py`
-  (FM / AM / SSB), which anyone in the voice channel's text chat can retune with slash
-  `/scanner freq 146.52` or `/scanner mode ssb`. See [Receiver mappings](#receiver-mappings).
+Each mapping is an SDR (Airspy Mini) that the bot runs itself through `receiver.py`
+(FM / AM / SSB / CW). Anyone in the voice channel's text chat can retune it with
+`/scanner freq 146.52` or `/scanner mode ssb`. See [Receiver](#receiver).
 
 - **DAVE (Discord's voice E2EE) is supported** through `@discordjs/voice` 0.19.2, which ships
   `@snazzah/davey` and enables DAVE by default. Nothing to configure.
-- ffmpeg captures each device (DirectShow) and encodes Opus directly, so there's no native
-  Opus module to build on Windows.
-- Self-healing: rejoins voice after drops, restarts capture if a device vanishes or ffmpeg exits,
-  and drops audio rather than drifting behind live (`max_latency_ms`).
+- ffmpeg encodes Opus directly, so there's no native Opus module to build.
+- Self-healing: rejoins voice after drops, restarts the receiver if the SDR stalls or exits,
+  drops audio rather than drifting behind live (`max_latency_ms`), and systemd restarts the
+  whole service if it dies.
 
 ## One bot per channel
 
@@ -22,52 +22,58 @@ application and token. The program runs them all; you just make N bots.
 
 ## Setup
 
+Debian 13 (trixie), headless, any machine with a USB port. x86 is comfortable at 3 MS/s; a
+Raspberry Pi 4/5 should keep up, a Pi 3 likely won't (watch for `SDR overflow` in the log).
+
 1. **Discord side**: make one bot per mapping and invite it. See
    [Discord setup](#discord-setup-once-per-mapping) below.
 
-2. **Install tools** on the Windows machine (elevated PowerShell):
-   ```powershell
-   winget install OpenJS.NodeJS.LTS    # Node 22.12+ required
-   winget install Gyan.FFmpeg
-   winget install NSSM.NSSM
-   ```
-   Open a new shell afterwards so PATH picks them up.
+2. **Free the SDR**: plug in the Airspy. Nothing else on the box may use it (no SDRTrunk,
+   no rtl_tcp-style servers); only one program can hold an SDR.
 
-   Windows blocks PowerShell scripts by default, which breaks `npm` ("npm.ps1 cannot be loaded
-   because running scripts is disabled"). Allow local scripts once:
-   ```powershell
-   Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
-   ```
-   (Or call `npm.cmd` instead of `npm` everywhere below.)
-
-3. **Get the code and dependencies**:
-   ```powershell
-   cd C:\
-   git clone https://github.com/acceptableEngineering/evsrt.org.git
-   cd evsrt.org\windows\discord-audio-bot
-   npm ci
+3. **Get the code** into `/opt` (the service can't read home directories):
+   ```sh
+   sudo apt-get install -y git
+   sudo git clone https://github.com/acceptableEngineering/evsrt.org.git /opt/evsrt.org
+   cd /opt/evsrt.org/linux/discord-audio-bot
    ```
 
-4. **Configure**:
-   ```powershell
-   copy config.example.yaml config.yaml
-   copy .env.example .env
-   npm run list-devices     # paste-ready device: lines, see "Finding the audio device" below
-   notepad config.yaml      # server ID, and per mapping: device, channel ID, token_env
-   notepad .env             # one bot token per mapping
+4. **Install**: `sudo ./install.sh`. It installs ffmpeg, Python with numpy/scipy, SoapySDR
+   with the Airspy driver, and Node.js 24 from NodeSource (Debian's own Node is too old). It
+   also creates the `discord-audio-bot` service user and a udev rule that keeps the Airspy from
+   USB power-saving. The first run stops after creating `config.yaml` and `.env` from the
+   examples.
+
+5. **Configure**:
+   ```sh
+   sudo nano config.yaml     # server ID, and per mapping: channel ID, token_env, receiver
+   sudo nano .env            # one bot token per mapping
    ```
 
-5. **Try it in the foreground**: `npm start`. Each mapping should log
-   `logged in as …` then `streaming "<device>" -> #<channel>`, and the bot appears in its voice
-   channel. Ctrl+C to stop.
+6. **Install again**: `sudo ./install.sh`. This time it checks the SDR is visible, installs
+   the systemd service, and starts it. Each mapping should log `logged in as …` then
+   `streaming receiver -> #<channel>`, and the bot appears in its voice channel.
 
-6. **Install as a service** (elevated): `powershell -ExecutionPolicy Bypass -File .\install-service.ps1`
-   It starts at boot, restarts on crash, and logs to `logs\bot.log` (rotated at 10 MB).
+**Running it:**
+
+| do                     | command                                                     |
+|------------------------|-------------------------------------------------------------|
+| follow the log         | `journalctl -u discord-audio-bot -f`                       |
+| status                 | `systemctl status discord-audio-bot`                       |
+| restart (after config) | `sudo systemctl restart discord-audio-bot`                 |
+| stop / start           | `sudo systemctl stop discord-audio-bot` / `start`           |
+| update                 | `cd /opt/evsrt.org && sudo git pull && sudo linux/discord-audio-bot/install.sh` |
+
+It starts at boot (after the network is up) and restarts 10 s after any crash, forever.
+Logs go to journald.
+
+To try it in the foreground instead, stop the service first (it holds the SDR):
+`sudo systemctl stop discord-audio-bot && sudo -u discord-audio-bot node bot.js`, then Ctrl+C.
 
 ## Discord setup (once per mapping)
 
 You need **Manage Server** on the target server to add bots. Repeat steps 1–4 for every
-device → channel mapping; each mapping gets its own bot.
+receiver → channel mapping; each mapping gets its own bot.
 
 1. **Create the application**
    - Go to <https://discord.com/developers/applications> → **New Application**.
@@ -77,7 +83,7 @@ device → channel mapping; each mapping gets its own bot.
 
 2. **Get the bot token**
    - Left menu → **Bot** → **Reset Token** → confirm (and 2FA if asked) → **Copy**.
-   - Paste it into `.env` on the Windows machine under a name of your choosing, e.g.
+   - Paste it into `.env` on the Linux box under a name of your choosing, e.g.
      `BOT_CHANNEL_1=...`, and use that same name as the mapping's `token_env` in `config.yaml`.
    - The token is shown **once**. Lost it or leaked it? **Reset Token** again and update `.env`.
      Never commit `.env` or paste the token anywhere else.
@@ -89,8 +95,8 @@ device → channel mapping; each mapping gets its own bot.
 
 4. **Invite it to your server**
    - Left menu → **OAuth2** → **OAuth2 URL Generator**.
-   - Scopes: tick **bot**, and also **applications.commands** if this bot will run a
-     [receiver mapping](#receiver-mappings) (that's what lets it add the `/scanner` command).
+   - Scopes: tick **bot** and **applications.commands** (that's what lets it add the
+     `/scanner` command). Any other scope makes it demand a Redirect URI.
    - Bot Permissions: tick **View Channels**, **Connect**, **Speak**. Nothing else is needed.
    - Integration type: **Guild Install**.
    - Copy the generated URL at the bottom, open it in a browser, pick your server →
@@ -114,29 +120,9 @@ When it's running, each bot sits in its channel showing as deafened (it never li
 lights up when audio comes through. Listeners join the channel as normal; DAVE encryption is
 negotiated automatically.
 
-## Finding the audio device
+## Receiver
 
-`npm run list-devices` asks ffmpeg for every DirectShow audio capture device and prints each
-one ready to paste into `config.yaml`:
-
-```
-  device: 'CABLE Output (VB-Audio Virtual Cable)'
-  device: '@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\wave_{...}'   # same device, stable ID
-```
-
-- Use **either** line. The friendly name is easier to read; the `@device_cm_…` ID survives the
-  device being renamed (Sound control panel, or Windows adding a "2- " prefix after a driver
-  reinstall). With several VB-Cables, the ID is the safer choice.
-- Keep the **single quotes**: the ID contains a backslash, which double quotes would mangle.
-- Pick the cable's **Output** (the recording side). SDRTrunk plays into `CABLE Input`;
-  the bot records from `CABLE Output`.
-- Not listed? It's disabled or hidden: Sound control panel → Recording → right-click →
-  Show Disabled Devices → Enable.
-- Same thing without the bot: `ffmpeg -hide_banner -list_devices true -f dshow -i dummy`
-
-## Receiver mappings
-
-A receiver mapping runs an SDR directly, with no SDR program, virtual cable or GUI involved:
+Each mapping runs an SDR directly, with no SDR program or GUI involved:
 
 ```
 Airspy Mini -> receiver.py (SoapySDR -> tune -> filter -> squelch -> FM/AM/SSB demod -> 24 kHz PCM)
@@ -187,40 +173,33 @@ against a second radio or a known-good station.
 **Restarts.** If the receiver or ffmpeg dies, it restarts on the current tuning. A restart of the
 whole service goes back to the config's default.
 
-### Receiver setup (Windows)
+### Receiver checks
 
-1. **Free the SDR.** Close SDRTrunk / SDR# / anything else using it, and turn off their
-   autostart. Only one program can hold an SDR.
-2. **Install radioconda** (Python + numpy + scipy + SoapySDR with the Airspy driver, all
-   prebuilt): download the Windows installer from
-   <https://github.com/ryanvolz/radioconda/releases> and run it. Where it lands depends on the
-   installer's choice ("All Users" -> `C:\ProgramData\radioconda`, "Just Me" -> under your user
-   folder). Find its `python.exe`:
-   ```powershell
-   Get-ChildItem C:\ProgramData\radioconda\python.exe, $env:USERPROFILE\radioconda\python.exe, $env:LOCALAPPDATA\radioconda\python.exe -ErrorAction SilentlyContinue | Select FullName
-   ```
-   That full path is what goes in `python:` below (a wrong one shows up in the log as
-   `could not start receiver (...): spawn ... ENOENT`).
-3. **Check it sees the SDR.** In the folder of this README:
-   ```powershell
-   <path to radioconda's python.exe> receiver.py --probe
-   ```
-   You should get `device: driver=airspy,...` with sample rates `3e+06, 6e+06` and a gain range.
-   "No SDRs found" = something else still has it open, or the Airspy's USB driver is missing
-   (if SDRTrunk could use it, the driver is fine).
-4. **Configure** the mapping in `config.yaml` (see the `radio` example in
-   `config.example.yaml`): set `python:` to the full path of radioconda's `python.exe`, and the
-   bot's `channel_id` / `token_env` like any mapping.
-5. **Allow the `/scanner` command**: re-run the bot's invite URL with the **applications.commands**
-   scope added (Discord setup step 4), for the bot whose token this mapping uses. Tick only
-   **bot** and **applications.commands** (any other scope makes it demand a Redirect URI).
-   Discord says the bot is already in the server; authorize anyway. It isn't kicked, and its roles
-   and channel overrides stay. Leave **General Information → Interactions Endpoint URL** blank:
-   if it's set, Discord sends commands there instead of to the bot. Users need **Use Application
-   Commands** in the channel (on by default).
-   The bot registers its commands for your server when it starts; the log says
-   `slash commands registered` (this also removes any commands an older version registered).
-6. `npm start` to try it, then `Restart-Service DiscordAudioBot`.
+- **Does it see the SDR?** With the service stopped:
+  `sudo -u discord-audio-bot python3 receiver.py --probe`. You should get
+  `device: driver=airspy,...` with sample rates `3e+06, 6e+06` and a gain range. `install.sh`
+  runs this too.
+- **`/scanner` allowed?** The bot's invite needs the **applications.commands** scope (Discord
+  setup step 4). Already invited without it? Re-run the invite URL with it added; Discord says
+  the bot is already in the server, authorize anyway (it isn't kicked, roles and overrides
+  stay). Leave **General Information → Interactions Endpoint URL** blank: if it's set, Discord
+  sends commands there instead of to the bot. Users need **Use Application Commands** in the
+  channel (on by default). The log says `slash commands registered` at start.
+
+### Health and monitoring
+
+- **systemd**: the service only counts as started once every mapping is logged in, in its voice
+  channel and getting audio. `systemctl status discord-audio-bot` shows a live status line
+  (`radio: 146.450 MHz FM`, or `DEGRADED: radio: voice down`). The bot pings systemd's
+  watchdog only while healthy: alive but stuck for 3 minutes (`WatchdogSec`) gets it restarted
+  like a crash. Logs go to the journal, which rotates them.
+- **HTTP**: with `health_port` set (example: 8089), `GET /health` returns 200 or 503 with JSON:
+  ```
+  {"ok":true,"uptime_s":812,"mappings":[{"name":"radio","ok":true,"discord":true,"voice":true,
+   "audio":true,"receiver":true,"audio_age_s":0,"tuned":"146.450 MHz FM · squelch -66 dB · gain 15 dB"}]}
+  ```
+  For Uptime Kuma, an HTTP monitor on `http://<box>:8089/health` (any 2xx = up) is enough; a
+  keyword monitor on `"ok":true` works too.
 
 ## Config
 
@@ -229,8 +208,7 @@ See `config.example.yaml`. Per mapping:
 | key              | meaning                                                                   |
 |------------------|---------------------------------------------------------------------------|
 | `name`           | label for logs                                                            |
-| `device`         | DirectShow device name or `@device_cm_…` ID (`npm run list-devices`)     |
-| `receiver`       | instead of `device`: run an SDR; keys below                               |
+| `receiver`       | the SDR to run; keys below                                                |
 | `channel_id`     | voice channel ID (regular voice channel; Stage channels aren't supported) |
 | `token_env`      | name of the variable in `.env` holding this mapping's bot token          |
 | `gain_db`        | optional level trim before encoding                                       |
@@ -238,13 +216,13 @@ See `config.example.yaml`. Per mapping:
 | `max_latency_ms` | optional, default 400; backlog beyond this is skipped to stay live        |
 
 `defaults:` sets any of the optional keys (and `ffmpeg:`, the ffmpeg path, and `python:`) for all
-mappings. After editing the config: `Restart-Service DiscordAudioBot`.
+mappings. After editing the config: `sudo systemctl restart discord-audio-bot`.
 
-`receiver:` keys (all optional except `python` on Windows):
+`receiver:` keys (all optional):
 
 | key               | default           | meaning                                                          |
 |-------------------|-------------------|------------------------------------------------------------------|
-| `python`          | `python`          | full path to radioconda's `python.exe`                           |
+| `python`          | `python3`         | Python with numpy, scipy and SoapySDR                            |
 | `device`          | `driver=airspy`   | SoapySDR device args (`receiver.py --probe`); add `,serial=…` to pick one of several |
 | `sample_rate`     | `3000000`         | SDR rate; Airspy Mini: 3000000 or 6000000                        |
 | `frequency_mhz`   | `146.45`          | default channel; `/scanner reset` returns here                          |
@@ -284,29 +262,34 @@ machine; neither file is in git.
 - **`missing "Connect"/"Speak" permission`**: fix the bot's role or the channel's overrides
   (Discord setup step 5).
 - **`token_env … reuses another mapping's token`**: each mapping needs its own bot.
-- **ffmpeg `Could not find audio only device`**: the name must match `list-devices` exactly.
-  If it works with `npm start` but not as a service, set the service to log on as the
-  desktop user: `nssm set DiscordAudioBot ObjectName .\<user> <password>`, then restart it.
 - **`env var X is empty`**: the `.env` name doesn't match the mapping's `token_env`.
 - **Choppy audio**: raise `max_latency_ms` (e.g. 800); check the logs for "skipped … to stay live".
 - **`could not register slash commands: Missing Access`**: the bot was invited without the
   **applications.commands** scope; re-invite it (Discord setup step 4). Audio still works meanwhile.
 - **`/scanner` doesn't show up**: it appears once the log says `slash commands registered`;
-  restart Discord (Ctrl+R) if the menu is stale. It only works in the receiver's voice-channel
+  reload Discord (Ctrl+R) if the menu is stale. It only works in the receiver's voice-channel
   text chat.
-- **`receiver failed: ... No module named 'SoapySDR'` / `DLL load failed`**: `python:` isn't
-  radioconda's `python.exe`, or isn't a full path.
+- **`receiver failed: ... No module named 'SoapySDR'`**: `python3-soapysdr` isn't installed;
+  re-run `sudo ./install.sh`.
 - **`receiver failed: RuntimeError: Unable to open ... device`, or `--probe` finds nothing**:
-  another program has the SDR open (SDRTrunk still running?).
-- **`SDR overflow`** in the log: the PC fell behind; use `sample_rate: 3000000`.
+  the Airspy isn't plugged in, another program has it open, or (`--probe` as yourself works
+  but not as `discord-audio-bot`) the udev rule didn't apply: replug it, or re-run
+  `install.sh`. `lsusb | grep 1d50:60a1` shows whether the box sees it at all.
+- **`SDR overflow`** in the log: the box fell behind; use `sample_rate: 3000000`, check
+  `top` for something else eating CPU, and use a USB 2/3 port directly (not a hub).
+- **Service keeps restarting**: `journalctl -u discord-audio-bot -n 100` shows why; a bad
+  token or config error is fatal on purpose so it gets noticed.
+- **`/scanner` says Discord sent just `squelch` (no value)**: Discord submitted a dropdown
+  suggestion instead of what was typed. Type the whole command and wait for the list to show
+  it before pressing Enter. Refused commands are logged with the exact text Discord sent.
 - **Silence on a busy channel**: squelch too high; compare `/scanner status`'s signal level to
   the squelch, or `/scanner squelch off` to hear the raw channel.
 
 ## Tests
 
-`npm test` (any OS with ffmpeg; no Discord connection): config validation, command parsing, and
-the capture → Opus packet path using a generated tone. With Python + numpy + scipy available
-(set `PYTHON` to its path, e.g. radioconda's) it also runs the receiver end to end on a
+`npm test` (Linux or macOS with ffmpeg; no Discord connection, no SDR): config validation,
+command parsing, and the audio → Opus packet path using a generated tone. With Python + numpy +
+scipy available (`python3`, or set `PYTHON`) it also runs the receiver end to end on a
 synthesized FM signal; otherwise that test is skipped.
 
 `npm run test:receiver` (Python only, no SDR): the receiver's DSP (FM/AM/USB/LSB/CW demod,
