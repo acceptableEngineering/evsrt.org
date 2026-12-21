@@ -470,7 +470,7 @@ def probe():
         args = dict(d)
         print("device:", ",".join(f"{k}={v}" for k, v in args.items()))
         try:
-            dev = SoapySDR.Device(args)
+            dev = SoapySDR.Device(d)  # the Kwargs itself: Debian's binding rejects a plain dict ("make() no match")
             rates = ", ".join(f"{r:g}" for r in dev.listSampleRates(SOAPY_SDR_RX, 0))
             g = dev.getGainRange(SOAPY_SDR_RX, 0)
             print(f"  sample rates: {rates}")
