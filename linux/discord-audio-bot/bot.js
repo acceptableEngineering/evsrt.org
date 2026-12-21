@@ -680,6 +680,13 @@ function startSource(m, onExit, rxState = null) {
 
 // ---------------------------------------------------------------- one bot per mapping
 
+const NET_ERRORS = new Set(["EAI_AGAIN", "ENOTFOUND", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"]);
+// Network trouble (retry) vs. everything else (fatal). Looks through fetch's error.cause chain.
+function isNetworkError(e) {
+  for (let x = e, i = 0; x && i < 5; x = x.cause, i++) if (NET_ERRORS.has(x.code)) return true;
+  return false;
+}
+
 class Bridge {
   constructor(m, guildId) {
     this.m = m;
@@ -717,7 +724,18 @@ class Bridge {
     if (this.m.receiver) {
       this.client.on(Events.InteractionCreate, (i) => this.onInteraction(i).catch((e) => log(this.m.name, `command error: ${e.message}`)));
     }
-    await this.client.login(this.m.token);
+    // At boot the network (DNS) can lag network-online.target: retry those here instead of
+    // exiting. Anything else (bad token, disallowed intents) still exits so it gets noticed.
+    for (let wait = 2000; ; wait = Math.min(wait * 2, 30_000)) {
+      try {
+        await this.client.login(this.m.token);
+        return;
+      } catch (e) {
+        if (!isNetworkError(e)) throw e;
+        log(this.m.name, `can't reach Discord (${e.code ?? e.message}); retrying login in ${wait / 1000}s`);
+        await sleep(wait);
+      }
+    }
   }
 
   // ---- audio
@@ -999,6 +1017,7 @@ function startSystemdNotify(bridges, everyMs = 10_000) {
   };
   let ready = false;
   let lastOk = null;
+  let everOk = false;
   const tick = () => {
     const r = healthReport(bridges);
     const status = `STATUS=${systemdStatus(r)}`;
@@ -1007,7 +1026,10 @@ function startSystemdNotify(bridges, everyMs = 10_000) {
       send("--ready", status);
     } else if (r.ok) send("WATCHDOG=1", status);
     else send(status);
-    if (lastOk !== null && r.ok !== lastOk) log("health", r.ok ? "healthy again" : systemdStatus(r));
+    // Log transitions only; not-yet-healthy during start-up isn't news.
+    if (r.ok && lastOk !== true) log("health", everOk ? "healthy again" : "healthy");
+    if (!r.ok && lastOk === true) log("health", systemdStatus(r));
+    if (r.ok) everOk = true;
     lastOk = r.ok;
   };
   const t = setInterval(tick, everyMs);
@@ -1048,7 +1070,7 @@ async function main() {
 }
 
 export {
-  commandDefs, describe, ffmpegArgs, healthReport, systemdStatus, helpText, loadConfig, parseDb, parseFreq, parseMode,
+  commandDefs, describe, ffmpegArgs, healthReport, isNetworkError, systemdStatus, helpText, loadConfig, parseDb, parseFreq, parseMode,
   parseCron, parsePpm, parseScanner, parseSchedule, planCommand, RxProcess, scannerPlan, startSource, suggest, zonedParts,
 };
 

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import {
-  commandDefs, describe, ffmpegArgs, healthReport, systemdStatus, helpText, loadConfig, parseDb, parseFreq, parseMode,
+  commandDefs, describe, ffmpegArgs, healthReport, isNetworkError, systemdStatus, helpText, loadConfig, parseDb, parseFreq, parseMode,
   parseCron, parseScanner, parseSchedule, planCommand, RxProcess, scannerPlan, startSource, suggest, zonedParts,
 } from "../bot.js";
 
@@ -62,6 +62,12 @@ test("systemd STATUS line: what's streaming, or which part is down", () => {
   assert.equal(systemdStatus({ ok: true, mappings: [good] }), "radio: 146.450 MHz FM");
   const bad = { ...good, ok: false, voice: false, audio: false };
   assert.equal(systemdStatus({ ok: false, mappings: [bad] }), "DEGRADED: radio: voice, audio down");
+});
+
+test("login: DNS/connect errors retry, a bad token doesn't", () => {
+  assert.equal(isNetworkError(Object.assign(new Error("getaddrinfo EAI_AGAIN discord.com"), { code: "EAI_AGAIN" })), true);
+  assert.equal(isNetworkError(new TypeError("fetch failed", { cause: Object.assign(new Error("x"), { code: "ENOTFOUND" }) })), true);
+  assert.equal(isNetworkError(Object.assign(new Error("An invalid token was provided."), { code: "TokenInvalid" })), false);
 });
 
 test("config: missing token is a clear error", () => {
