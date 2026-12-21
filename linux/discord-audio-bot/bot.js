@@ -700,7 +700,7 @@ class Bridge {
     this.rxState = m.receiver ? { ...m.receiver.default, ppm: m.receiver.ppm } : null; // survives receiver restarts
     this.idleTimer = null;
     this.scheduleTimer = null;
-    this.client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
+    this.client = null; // made in start(); a failed login leaves a client unusable, so each try gets a new one
     // Never pause for lack of listeners: keep draining the source so it stays live, and so
     // nothing piles up while the voice connection is reconnecting.
     this.player = createAudioPlayer({
@@ -710,7 +710,8 @@ class Bridge {
     this.player.on(AudioPlayerStatus.Idle, () => this.scheduleSource("source ended"));
   }
 
-  async start() {
+  newClient() {
+    this.client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
     this.client.once(Events.ClientReady, (c) => {
       log(this.m.name, `logged in as ${c.user.tag}`);
       this.startSource();
@@ -724,13 +725,18 @@ class Bridge {
     if (this.m.receiver) {
       this.client.on(Events.InteractionCreate, (i) => this.onInteraction(i).catch((e) => log(this.m.name, `command error: ${e.message}`)));
     }
+  }
+
+  async start() {
     // At boot the network (DNS) can lag network-online.target: retry those here instead of
     // exiting. Anything else (bad token, disallowed intents) still exits so it gets noticed.
     for (let wait = 2000; ; wait = Math.min(wait * 2, 30_000)) {
+      this.newClient();
       try {
         await this.client.login(this.m.token);
         return;
       } catch (e) {
+        await this.client.destroy().catch(() => {});
         if (!isNetworkError(e)) throw e;
         log(this.m.name, `can't reach Discord (${e.code ?? e.message}); retrying login in ${wait / 1000}s`);
         await sleep(wait);
@@ -944,7 +950,7 @@ class Bridge {
     const last = this.source?.lastPacketAt() ?? 0;
     const audioAgeS = last ? Math.round((now - last) / 100) / 10 : null;
     const checks = {
-      discord: this.client.isReady(),
+      discord: Boolean(this.client?.isReady()),
       voice: this.connection?.state.status === VoiceConnectionStatus.Ready,
       audio: last > 0 && now - last < HEALTH_AUDIO_MS,
     };
@@ -963,7 +969,7 @@ class Bridge {
     this.source?.stop();
     this.player.stop(true);
     this.connection?.destroy();
-    await this.client.destroy();
+    await this.client?.destroy();
   }
 }
 
